@@ -1,5 +1,6 @@
 import path from 'path';
 import fs from 'fs';
+import http from 'http';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
@@ -7,18 +8,26 @@ import { spawn } from 'child_process';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
   cleanLyricsQuery,
+  computeLiveHypeScore,
   deduplicateTracks,
+  doesYoutubeTitleMatchTrack,
   extractExpressionSearchQuery,
   formatDuration,
+  isCleanOfficialArtistTrack,
+  mergeHypeLeaderboardEntries,
+  normalizeSearchQueryTypos,
   parseDurationSeconds,
   parseGeminiErrorMessage,
+  rankSearchResults,
+  scoreTrackMatch,
+  type HypeLeaderboardEntry,
 } from './src/utils/musicLogic.ts';
 import type { Track } from './src/types.ts';
 
 dotenv.config();
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 
 const PORT = process.env.PORT || 3000;
 
@@ -34,7 +43,11 @@ const ai = apiKey
     })
   : null;
 
-async function generateWithModelFallback(contents: string, responseSchema: any): Promise<string> {
+async function generateWithModelFallback(
+  contents: string | { parts: any[] },
+  responseSchema: any,
+  timeoutMs = 11000
+): Promise<string> {
   if (!ai) {
     throw new Error('Gemini API key is not configured.');
   }
@@ -43,7 +56,7 @@ async function generateWithModelFallback(contents: string, responseSchema: any):
 
   for (const model of models) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await ai.models.generateContent({
         model,
@@ -77,6 +90,27 @@ async function fetchWithTimeout(url: string, timeoutMs = 6500): Promise<Response
   } finally {
     clearTimeout(timer);
   }
+}
+
+// Fast bounded TTL cache so prefetching & repeated plays/searches resolve in <5ms
+const apiResultCache = new Map<string, { value: any; expiresAt: number }>();
+
+function getCachedApi<T>(key: string): T | null {
+  const hit = apiResultCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    apiResultCache.delete(key);
+    return null;
+  }
+  return hit.value as T;
+}
+
+function setCachedApi(key: string, value: any, ttlMs = 10 * 60_000): void {
+  if (apiResultCache.size >= 800) {
+    const oldestKey = apiResultCache.keys().next().value;
+    if (oldestKey) apiResultCache.delete(oldestKey);
+  }
+  apiResultCache.set(key, { value, expiresAt: Date.now() + ttlMs });
 }
 
 // =========================================================================
@@ -332,7 +366,7 @@ async function searchDeezer(query: string, limit = 12): Promise<Track[]> {
 
 async function searchAudius(query: string, limit = 8): Promise<Track[]> {
   try {
-    const url = `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=GlobalBeat`;
+    const url = `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=ZUNELORA`;
     const res = await fetchWithTimeout(url);
     if (!res.ok) return [];
     const data = await res.json();
@@ -350,7 +384,7 @@ async function searchAudius(query: string, limit = 8): Promise<Track[]> {
           duration: formatDuration(durSec),
           durationSeconds: durSec,
           coverUrl: r.artwork?.['480x480'] || r.artwork?.['150x150'] || '',
-          audioUrl: `https://discoveryprovider.audius.co/v1/tracks/${r.id}/stream?app_name=GlobalBeat`,
+          audioUrl: `https://discoveryprovider.audius.co/v1/tracks/${r.id}/stream?app_name=ZUNELORA`,
           source: 'audius' as const,
           isFullTrack: true,
           lyrics: '',
@@ -420,12 +454,24 @@ async function searchYouTubeTracks(query: string, limit = 8): Promise<Track[]> {
 
 async function scrapeYouTubeVideoId(query: string): Promise<{ videoId: string; alternativeIds: string[]; title: string } | null> {
   try {
-    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query + ' song')}`;
+    const ytTracks = await searchYouTubeTracks(query, 8);
+    if (ytTracks.length > 0) {
+      const ids = ytTracks.map((t) => t.youtubeId).filter((id): id is string => Boolean(id));
+      if (ids.length > 0) {
+        return {
+          videoId: ids[0],
+          alternativeIds: ids.slice(1, 6),
+          title: ytTracks[0].title || query,
+        };
+      }
+    }
+
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query + ' official audio')}`;
     const res = await fetchWithTimeout(url, 5500);
     if (!res.ok) return null;
     const html = await res.text();
     const matches = [...html.matchAll(/"videoId":"([a-zA-Z0-9_-]{11})"/g)].map((m) => m[1]);
-    const uniqueIds = Array.from(new Set(matches)).slice(0, 5);
+    const uniqueIds = Array.from(new Set(matches)).slice(0, 6);
     if (uniqueIds.length === 0) return null;
     return { videoId: uniqueIds[0], alternativeIds: uniqueIds.slice(1), title: query };
   } catch {
@@ -597,6 +643,34 @@ async function resolveSignedSoundCloudM3u8(scId: string): Promise<string | null>
   return String(signJson?.url || '') || null;
 }
 
+function isSafePublicHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+      return false;
+    }
+    if (
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '[::1]' ||
+      host.startsWith('10.') ||
+      host.startsWith('127.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      /^\[?(fc|fd|fe80)/i.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 app.get('/api/music/download', async (req, res) => {
   try {
     const rawUrl = String(req.query.url || '').trim();
@@ -610,6 +684,7 @@ app.get('/api/music/download', async (req, res) => {
       }
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Access-Control-Allow-Origin', '*');
 
       const ff = spawn('ffmpeg', [
         '-loglevel',
@@ -641,20 +716,44 @@ app.get('/api/music/download', async (req, res) => {
       return res.status(400).json({ error: 'Missing url parameter' });
     }
 
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' || !isAllowedHostSuffix(parsed.hostname, ALLOWED_AUDIO_DOWNLOAD_HOSTS)) {
-      return res.status(403).json({ error: 'Host not permitted for offline audio download' });
+    if (!isSafePublicHttpsUrl(rawUrl)) {
+      return res.status(403).json({ error: 'Host not permitted for audio download' });
     }
 
-    const upstream = await fetch(parsed.toString(), { headers: FETCH_HEADERS });
+    const reqHeaders: Record<string, string> = { ...FETCH_HEADERS };
+    if (typeof req.headers.range === 'string' && req.headers.range.trim()) {
+      reqHeaders.Range = req.headers.range.trim();
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    const upstream = await fetch(rawUrl, {
+      headers: reqHeaders,
+      redirect: 'follow',
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timer));
+
     if (!upstream.ok || !upstream.body) {
       return res.status(upstream.status || 502).json({ error: 'Failed to fetch audio file' });
     }
 
+    if (upstream.url && !isSafePublicHttpsUrl(upstream.url)) {
+      return res.status(403).json({ error: 'Redirect target not permitted' });
+    }
+
     const ct = upstream.headers.get('content-type') || 'audio/mp4';
+    if (ct.includes('text/html')) {
+      return res.status(502).json({ error: 'Upstream URL did not return valid audio data' });
+    }
+
     const cl = upstream.headers.get('content-length');
+    const cr = upstream.headers.get('content-range');
+    res.status(upstream.status === 206 ? 206 : 200);
     res.setHeader('Content-Type', ct);
     if (cl) res.setHeader('Content-Length', cl);
+    if (cr) res.setHeader('Content-Range', cr);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'no-store');
 
     const reader = upstream.body.getReader();
@@ -693,45 +792,14 @@ app.get('/api/music/download-cover', async (req, res) => {
 });
 
 // =========================================================================
-// On-Demand Full-Length Audio Resolver (Converts any 30s preview or YT track to full audio)
+// On-Demand Full-Length Audio Resolver (Strict Title + Artist + Duration Verified)
 // =========================================================================
-function scoreTrackMatch(candidate: Track, targetTitle: string, targetArtist: string): number {
-  const cleanTarget = targetTitle.toLowerCase().replace(/[^a-z0-9\u0980-\u09FF]+/g, ' ').trim();
-  const cleanCandidate = candidate.title.toLowerCase().replace(/[^a-z0-9\u0980-\u09FF]+/g, ' ').trim();
-
-  if (cleanTarget === cleanCandidate) return 1.5;
-
-  const targetTokens = cleanTarget.split(/\s+/).filter((w) => w.length >= 2);
-  if (targetTokens.length === 0) return 0;
-
-  let titleHits = 0;
-  for (const tok of targetTokens) {
-    if (cleanCandidate.includes(tok)) titleHits++;
-  }
-  const titleRatio = titleHits / targetTokens.length;
-
-  // Title must match at least 65% of words to even be considered a candidate!
-  if (titleRatio < 0.65) return 0;
-
-  let artistBonus = 0;
-  if (targetArtist) {
-    const cleanArtist = targetArtist.toLowerCase().replace(/[^a-z0-9\u0980-\u09FF]+/g, ' ').trim();
-    const candidateArtist = candidate.artist.toLowerCase();
-    const artistTokens = cleanArtist.split(/\s+/).filter((w) => w.length >= 2);
-    if (artistTokens.some((tok) => candidateArtist.includes(tok))) {
-      artistBonus = 0.35;
-    }
-  }
-
-  const sourceBonus = candidate.source === 'jiosaavn' ? 0.1 : 0.05;
-  return titleRatio + artistBonus + sourceBonus;
-}
-
 app.get('/api/music/full-audio', async (req, res) => {
   try {
     const rawQ = String(req.query.q || '').trim();
     const title = String(req.query.title || '').trim();
     const artist = String(req.query.artist || '').trim();
+    const targetDuration = Number(req.query.duration || 0);
     const cleaned = title && artist ? cleanLyricsQuery(title, artist) : { title: rawQ, artist: '' };
     const searchQ = [cleaned.artist, cleaned.title].filter(Boolean).join(' ').trim() || rawQ;
 
@@ -739,12 +807,18 @@ app.get('/api/music/full-audio', async (req, res) => {
       return res.status(400).json({ error: 'Missing query parameter' });
     }
 
+    const cacheKey = `full:${searchQ.toLowerCase()}:${Math.round(targetDuration / 10)}`;
+    const cached = getCachedApi<any>(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+
     const titleOnly = cleaned.title;
     const [saavnHits1, saavnHits2, scHits, audiusHits] = await Promise.all([
-      searchJioSaavn(searchQ, 5),
-      titleOnly && titleOnly !== searchQ ? searchJioSaavn(titleOnly, 5) : Promise.resolve([]),
-      searchSoundCloud(searchQ, 6),
-      searchAudius(searchQ, 3),
+      searchJioSaavn(searchQ, 6),
+      titleOnly && titleOnly !== searchQ ? searchJioSaavn(titleOnly, 6) : Promise.resolve([]),
+      searchSoundCloud(searchQ, 8),
+      searchAudius(searchQ, 4),
     ]);
 
     const candidates = deduplicateTracks([
@@ -758,18 +832,22 @@ app.get('/api/music/full-audio', async (req, res) => {
       return res.status(404).json({ error: 'No full-length audio stream found' });
     }
 
+    const minScore = cleaned.artist ? 0.95 : 0.75;
     const scored = candidates
-      .map((c) => ({ track: c, score: scoreTrackMatch(c, cleaned.title || rawQ, cleaned.artist) }))
-      .filter((item) => item.score >= 0.65)
+      .map((c) => ({
+        track: c,
+        score: scoreTrackMatch(c, cleaned.title || rawQ, cleaned.artist, targetDuration),
+      }))
+      .filter((item) => item.score >= minScore)
       .sort((a, b) => b.score - a.score);
 
     if (scored.length === 0) {
-      return res.status(404).json({ error: 'No verified audio stream matched this song title' });
+      return res.status(404).json({ error: 'No verified audio stream matched this song and artist' });
     }
 
     const best = scored[0].track;
 
-    res.json({
+    const payload = {
       audioUrl: best.audioUrl,
       durationSeconds: best.durationSeconds || 0,
       duration: best.duration,
@@ -778,7 +856,9 @@ app.get('/api/music/full-audio', async (req, res) => {
       coverUrl: best.coverUrl,
       verifiedTitle: best.title,
       verifiedArtist: best.artist,
-    });
+    };
+    setCachedApi(cacheKey, payload, 15 * 60_000);
+    res.json(payload);
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Full audio resolution failed' });
   }
@@ -796,6 +876,12 @@ app.get('/api/music/search', async (req, res) => {
       return res.json({ tracks: [], youtubeMatch: null });
     }
 
+    const cacheKey = `search:${source}:${query.toLowerCase()}`;
+    const cached = getCachedApi<any>(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+
     const tasks: Promise<Track[]>[] = [];
     if (source === 'all' || source === 'jiosaavn') tasks.push(searchJioSaavn(query, 6));
     if (source === 'all' || source === 'soundcloud') tasks.push(searchSoundCloud(query, 8));
@@ -810,13 +896,47 @@ app.get('/api/music/search', async (req, res) => {
     ]);
 
     const merged = deduplicateTracks(trackArrays.flat());
+    let ranked = rankSearchResults(merged, query);
+    let correctedQuery: string | null = null;
+    let finalYtMatch = ytMatch;
 
-    // Ensure the top matches carry both full-length audio and a Video ID when available
-    if (ytMatch && merged.length > 0 && !merged[0].youtubeId) {
-      merged[0] = { ...merged[0], youtubeId: ytMatch.videoId };
+    if (ranked.length === 0) {
+      const typoCheck = normalizeSearchQueryTypos(query);
+      if (typoCheck.wasCorrected && typoCheck.normalized) {
+        correctedQuery = typoCheck.normalized;
+        const retryTasks: Promise<Track[]>[] = [];
+        if (source === 'all' || source === 'jiosaavn') retryTasks.push(searchJioSaavn(correctedQuery, 6));
+        if (source === 'all' || source === 'soundcloud') retryTasks.push(searchSoundCloud(correctedQuery, 8));
+        if (source === 'all' || source === 'youtube') retryTasks.push(searchYouTubeTracks(correctedQuery, 8));
+        if (source === 'all' || source === 'audius') retryTasks.push(searchAudius(correctedQuery, 6));
+        if (source === 'all' || source === 'itunes') retryTasks.push(searchItunes(correctedQuery, 8));
+        if (source === 'all' || source === 'deezer') retryTasks.push(searchDeezer(correctedQuery, 8));
+
+        const [retryArrays, retryYt] = await Promise.all([
+          Promise.all(retryTasks),
+          scrapeYouTubeVideoId(correctedQuery),
+        ]);
+        const retryMerged = deduplicateTracks(retryArrays.flat());
+        if (retryMerged.length > 0) {
+          ranked = rankSearchResults(retryMerged, correctedQuery);
+          finalYtMatch = retryYt || ytMatch;
+        }
+      }
     }
 
-    res.json({ tracks: merged, youtubeMatch: ytMatch });
+    // Attach verified matching YouTube Video ID ONLY to tracks matching that video title
+    if (
+      finalYtMatch &&
+      ranked.length > 0 &&
+      !ranked[0].youtubeId &&
+      doesYoutubeTitleMatchTrack(finalYtMatch.title, '', ranked[0])
+    ) {
+      ranked[0] = { ...ranked[0], youtubeId: finalYtMatch.videoId };
+    }
+
+    const payload = { tracks: ranked, youtubeMatch: finalYtMatch, correctedQuery };
+    setCachedApi(cacheKey, payload, 8 * 60_000);
+    res.json(payload);
   } catch (error: any) {
     console.error('Global Search Error:', error);
     res.status(500).json({ error: error.message || 'Search failed' });
@@ -830,90 +950,1136 @@ app.get('/api/music/youtube', async (req, res) => {
     if (!query) {
       return res.status(400).json({ error: 'Missing query parameter q' });
     }
+    const cacheKey = `yt:${query.toLowerCase()}`;
+    const cached = getCachedApi<any>(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
     const ytMatch = await scrapeYouTubeVideoId(query);
     if (!ytMatch) {
       return res.status(404).json({ error: 'No YouTube stream found for this track' });
     }
+    setCachedApi(cacheKey, ytMatch, 15 * 60_000);
     res.json(ytMatch);
   } catch (error: any) {
     res.status(500).json({ error: error.message || 'YouTube resolver failed' });
   }
 });
 
-// Live global & country charts
-app.get('/api/music/charts', async (req, res) => {
+// Infinite Smart Radio / Mood Capsule Station Builder
+app.get('/api/music/radio', async (req, res) => {
   try {
-    const country = String(req.query.country || 'global').toLowerCase();
+    const seed = String(req.query.q || '').trim();
+    const excludeRaw = String(req.query.exclude || '').trim();
+    const excludeSet = new Set(excludeRaw ? excludeRaw.split(',').map((s) => s.trim()) : []);
+    const q = seed || 'Global Top Acoustic Midnight Flow';
+    const cacheKey = `radio:${q.toLowerCase()}`;
+    let pool = getCachedApi<Track[]>(cacheKey);
 
-    if (country === 'global') {
-      const chartRes = await fetchWithTimeout('https://api.deezer.com/chart/0/tracks?limit=20');
-      if (chartRes.ok) {
-        const data = await chartRes.json();
-        const items = Array.isArray(data?.data) ? data.data : [];
-        const tracks: Track[] = items
-          .filter((r: any) => r.preview && r.title)
-          .map((r: any, idx: number) => ({
-            id: `chart-deezer-${r.id}`,
-            title: r.title_short || r.title,
-            artist: r.artist?.name || 'Global Artist',
-            album: r.album?.title || 'Global Top Chart',
-            genre: 'Global Top 50',
-            duration: formatDuration(Number(r.duration || 195)),
-            durationSeconds: Number(r.duration || 195),
-            coverUrl: r.album?.cover_medium || r.album?.cover_big || '',
-            audioUrl: r.preview,
-            source: 'deezer' as const,
-            isFullTrack: false,
-            lyrics: '',
-            hypeCount: Math.max(500, 6200 - idx * 240),
-            likesCount: Math.max(200, 3100 - idx * 110),
-            year: 2026,
-            isLiked: false,
-          }));
-        return res.json({ tracks });
+    if (!pool) {
+      const [saavnHits, scHits, itunesHits] = await Promise.all([
+        searchJioSaavn(q, 8),
+        searchSoundCloud(q, 6),
+        searchItunes(q, 6),
+      ]);
+      pool = rankSearchResults(deduplicateTracks([...saavnHits, ...scHits, ...itunesHits]), q);
+      setCachedApi(cacheKey, pool, 10 * 60_000);
+    }
+
+    const filtered = pool.filter((t) => !excludeSet.has(t.id)).slice(0, 12);
+    res.json({ tracks: filtered.length > 0 ? filtered : pool.slice(0, 10) });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || 'Radio station unavailable', tracks: [] });
+  }
+});
+
+// =========================================================================
+// Shared Persistent Community Hype Leaderboard + Live Chart Signal Engine
+// =========================================================================
+const HYPE_STORE_DIR = path.join(process.cwd(), '.runtime');
+const HYPE_STORE_FILE = path.join(HYPE_STORE_DIR, 'hype-leaderboard.json');
+
+interface HypeStoreDiskShape {
+  updatedAt: number;
+  totalSignals: number;
+  entries: HypeLeaderboardEntry[];
+}
+
+const hypeStoreMap = new Map<string, HypeLeaderboardEntry>();
+let hypeStoreTotalSignals = 0;
+let hypeStoreUpdatedAt = Date.now();
+let hypeLastLiveSeedAt = 0;
+let hypeDiskWriteTimer: ReturnType<typeof setTimeout> | null = null;
+let hypeInitPromise: Promise<void> | null = null;
+
+function sanitizeShortText(raw: unknown, maxLen: number, fallback: string): string {
+  const cleaned = String(raw ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLen);
+}
+
+function sanitizeHttpUrl(raw: unknown, maxLen = 700): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (s.startsWith('/api/') || s.startsWith('/src/assets/')) return s.slice(0, maxLen);
+  if (/^https?:\/\//i.test(s)) return s.slice(0, maxLen);
+  return '';
+}
+
+function sanitizeIncomingTrack(raw: any): Track | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = sanitizeShortText(raw.id, 120, '');
+  const title = sanitizeShortText(raw.title, 180, '');
+  const artist = sanitizeShortText(raw.artist, 140, '');
+  if (!id || !title || !artist) return null;
+  if (id.startsWith('local-')) return null;
+
+  const allowedSources = new Set(['audius', 'itunes', 'deezer', 'youtube', 'jiosaavn', 'soundcloud']);
+  const source = allowedSources.has(String(raw.source || ''))
+    ? (String(raw.source) as Track['source'])
+    : 'deezer';
+
+  const durSec = Math.min(7200, Math.max(0, Math.round(Number(raw.durationSeconds || 0)) || 0));
+  const yearNum = Math.min(2030, Math.max(1950, Math.round(Number(raw.year || 2026)) || 2026));
+
+  return {
+    id,
+    title,
+    artist,
+    album: sanitizeShortText(raw.album, 160, 'Global Release'),
+    genre: sanitizeShortText(raw.genre, 80, 'Global Streaming'),
+    duration: sanitizeShortText(raw.duration, 20, durSec > 0 ? formatDuration(durSec) : '3:15'),
+    durationSeconds: durSec || 195,
+    coverUrl: sanitizeHttpUrl(raw.coverUrl, 600),
+    audioUrl: sanitizeHttpUrl(raw.audioUrl, 800),
+    youtubeId: raw.youtubeId ? sanitizeShortText(raw.youtubeId, 32, '') : undefined,
+    source,
+    isFullTrack: Boolean(raw.isFullTrack),
+    lyrics: '',
+    hypeCount: Math.min(500_000, Math.max(0, Math.round(Number(raw.hypeCount || 0)) || 0)),
+    likesCount: Math.min(500_000, Math.max(0, Math.round(Number(raw.likesCount || 0)) || 0)),
+    year: yearNum,
+    isLiked: Boolean(raw.isLiked),
+  };
+}
+
+function scheduleHypeStoreFlush(): void {
+  if (hypeDiskWriteTimer) clearTimeout(hypeDiskWriteTimer);
+  hypeDiskWriteTimer = setTimeout(() => {
+    try {
+      fs.mkdirSync(HYPE_STORE_DIR, { recursive: true });
+      const payload: HypeStoreDiskShape = {
+        updatedAt: hypeStoreUpdatedAt,
+        totalSignals: hypeStoreTotalSignals,
+        entries: Array.from(hypeStoreMap.values()).slice(0, 120),
+      };
+      const tmpPath = `${HYPE_STORE_FILE}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+      fs.renameSync(tmpPath, HYPE_STORE_FILE);
+    } catch (err) {
+      console.error('Failed to persist hype leaderboard:', err);
+    }
+  }, 350);
+}
+
+function loadHypeStoreFromDisk(): void {
+  try {
+    if (!fs.existsSync(HYPE_STORE_FILE)) return;
+    const raw = fs.readFileSync(HYPE_STORE_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<HypeStoreDiskShape>;
+    if (Array.isArray(parsed?.entries)) {
+      for (const item of parsed.entries) {
+        if (!item?.id || !item?.track?.title) continue;
+        const score = computeLiveHypeScore(item);
+        hypeStoreMap.set(item.id, { ...item, liveScore: score });
+      }
+    }
+    if (typeof parsed?.totalSignals === 'number' && parsed.totalSignals >= 0) {
+      hypeStoreTotalSignals = parsed.totalSignals;
+    }
+    if (typeof parsed?.updatedAt === 'number' && parsed.updatedAt > 0) {
+      hypeStoreUpdatedAt = parsed.updatedAt;
+    }
+  } catch {
+    // start clean if corrupted
+  }
+}
+
+loadHypeStoreFromDisk();
+
+async function fetchAudiusTrending(limit = 16): Promise<Track[]> {
+  try {
+    const url = `https://discoveryprovider.audius.co/v1/tracks/trending?app_name=ZUNELORA&limit=${limit}`;
+    const res = await fetchWithTimeout(url, 6000);
+    if (!res.ok) return [];
+    const data = await res.json();
+    const results = Array.isArray(data?.data) ? data.data : [];
+    return results
+      .filter((r: any) => r.id && r.title)
+      .map((r: any, idx: number) => {
+        const durSec = Number(r.duration || 200);
+        const favs = Number(r.favorite_count || 120);
+        const plays = Number(r.play_count || 1000);
+        return {
+          id: `audius-${r.id}`,
+          title: String(r.title),
+          artist: String(r.user?.name || r.user?.handle || 'Independent Artist'),
+          album: r.genre ? `${r.genre} Trending` : 'Audius Live Trending',
+          genre: String(r.genre || 'Trending'),
+          duration: formatDuration(durSec),
+          durationSeconds: durSec,
+          coverUrl: r.artwork?.['480x480'] || r.artwork?.['150x150'] || '',
+          audioUrl: `https://discoveryprovider.audius.co/v1/tracks/${r.id}/stream?app_name=ZUNELORA`,
+          source: 'audius' as const,
+          isFullTrack: true,
+          lyrics: '',
+          hypeCount: Math.max(350, Math.min(9800, favs + Math.round(plays / 20) + (limit - idx) * 65)),
+          likesCount: Math.max(90, Math.min(4800, favs)),
+          year: r.release_date ? new Date(r.release_date).getFullYear() : 2026,
+          isLiked: false,
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+async function fetchDeezerGlobalChart(limit = 22): Promise<Track[]> {
+  try {
+    const chartRes = await fetchWithTimeout(`https://api.deezer.com/chart/0/tracks?limit=${limit}`, 6000);
+    if (!chartRes.ok) return [];
+    const data = await chartRes.json();
+    const items = Array.isArray(data?.data) ? data.data : [];
+    return items
+      .filter((r: any) => r.preview && r.title)
+      .map((r: any, idx: number) => ({
+        id: `chart-deezer-${r.id}`,
+        title: r.title_short || r.title,
+        artist: r.artist?.name || 'Global Artist',
+        album: r.album?.title || 'Global Top Chart',
+        genre: 'Global Top 50',
+        duration: formatDuration(Number(r.duration || 195)),
+        durationSeconds: Number(r.duration || 195),
+        coverUrl: r.album?.cover_big || r.album?.cover_medium || '',
+        audioUrl: r.preview,
+        source: 'deezer' as const,
+        isFullTrack: false,
+        lyrics: '',
+        hypeCount: Math.max(600, 6500 - idx * 210),
+        likesCount: Math.max(240, 3200 - idx * 105),
+        year: 2026,
+        isLiked: false,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function fetchDeezerPlaylistTracks(playlistId: string, genreLabel: string, limit = 20): Promise<Track[]> {
+  try {
+    const res = await fetchWithTimeout(`https://api.deezer.com/playlist/${playlistId}/tracks?limit=${limit}`, 6000);
+    if (!res.ok) return [];
+    const data = await res.json();
+    const items = Array.isArray(data?.data) ? data.data : [];
+    return items
+      .filter((r: any) => r.preview && r.title)
+      .map((r: any, idx: number) => ({
+        id: `dzpl-${r.id}`,
+        title: r.title_short || r.title,
+        artist: r.artist?.name || 'Chart Artist',
+        album: r.album?.title || genreLabel,
+        genre: genreLabel,
+        duration: formatDuration(Number(r.duration || 190)),
+        durationSeconds: Number(r.duration || 190),
+        coverUrl: r.album?.cover_big || r.album?.cover_medium || '',
+        audioUrl: r.preview,
+        source: 'deezer' as const,
+        isFullTrack: false,
+        lyrics: '',
+        hypeCount: Math.max(480, 5600 - idx * 190),
+        likesCount: Math.max(190, 2700 - idx * 90),
+        year: 2026,
+        isLiked: false,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function fetchItunesCountryChart(countryCode: string, genreFallback: string, limit = 20): Promise<Track[]> {
+  try {
+    const res = await fetchWithTimeout(
+      `https://itunes.apple.com/${encodeURIComponent(countryCode)}/rss/topsongs/limit=${limit}/json`,
+      6000
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    const entries = Array.isArray(data?.feed?.entry) ? data.feed.entry : [];
+    const tracks: Track[] = [];
+    for (let idx = 0; idx < entries.length; idx++) {
+      const e = entries[idx];
+      const title = String(e?.['im:name']?.label || '').trim();
+      const artist = String(e?.['im:artist']?.label || '').trim();
+      const rawId = String(e?.id?.attributes?.['im:id'] || `${countryCode}-${idx}`).trim();
+      const links = Array.isArray(e?.link) ? e.link : [];
+      const audioLink = links.find((l: any) => String(l?.attributes?.type || '').includes('audio'))?.attributes?.href;
+      if (!title || !artist || !audioLink) continue;
+
+      const imgs = Array.isArray(e?.['im:image']) ? e['im:image'] : [];
+      const rawArt = String(imgs[imgs.length - 1]?.label || imgs[0]?.label || '');
+      const hiResArt = rawArt ? rawArt.replace(/\d+x\d+bb/, '600x600bb') : '';
+      const rawDurMs = Number(links.find((l: any) => l?.['im:duration']?.label)?.['im:duration']?.label || 195000);
+      const durSec = Math.max(30, Math.round(rawDurMs / 1000));
+      const releaseDate = String(e?.['im:releaseDate']?.label || '');
+      const year = releaseDate ? new Date(releaseDate).getFullYear() : 2026;
+
+      tracks.push({
+        id: `itunes-chart-${countryCode}-${rawId}`,
+        title,
+        artist,
+        album: String(e?.['im:collection']?.['im:name']?.label || `${countryCode.toUpperCase()} Top Chart`),
+        genre: String(e?.category?.attributes?.label || genreFallback),
+        duration: formatDuration(durSec),
+        durationSeconds: durSec,
+        coverUrl: hiResArt,
+        audioUrl: String(audioLink),
+        source: 'itunes',
+        isFullTrack: false,
+        lyrics: '',
+        hypeCount: Math.max(450, 5800 - idx * 200),
+        likesCount: Math.max(180, 2900 - idx * 95),
+        year: Number.isFinite(year) ? year : 2026,
+        isLiked: false,
+      });
+    }
+    return tracks;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchJioSaavnLiveChartPlaylist(limit = 16): Promise<Track[]> {
+  try {
+    const launchRes = await fetchWithTimeout(
+      'https://www.jiosaavn.com/api.php?__call=webapi.getLaunchData&api_version=4&_format=json&_marker=0&ctx=web6dot0',
+      5500
+    );
+    let playlistId = '1134548194';
+    if (launchRes.ok) {
+      const launchData = await launchRes.json();
+      const firstChart = Array.isArray(launchData?.charts) ? launchData.charts[0] : null;
+      if (firstChart?.id) playlistId = String(firstChart.id);
+    }
+
+    const plRes = await fetchWithTimeout(
+      `https://www.jiosaavn.com/api.php?__call=playlist.getDetails&listid=${encodeURIComponent(
+        playlistId
+      )}&api_version=4&_format=json&_marker=0&ctx=web6dot0`,
+      6000
+    );
+    if (!plRes.ok) return [];
+    const plData = await plRes.json();
+    const list = Array.isArray(plData?.list) ? plData.list.slice(0, limit) : [];
+
+    const resolved = await Promise.all(
+      list.map(async (r: any, idx: number) => {
+        const encUrl = r?.more_info?.encrypted_media_url || r?.encrypted_media_url;
+        if (!encUrl || !r?.title) return null;
+        const durSec = Number(r?.more_info?.duration || r?.duration || 210);
+        if (durSec < 45) return null;
+        const streamUrl = await resolveSaavnStreamUrl(encUrl);
+        if (!streamUrl) return null;
+        const art = typeof r.image === 'string' ? r.image.replace('150x150', '500x500') : '';
+        const primaryArtists =
+          r?.more_info?.artistMap?.primary_artists?.map((a: any) => a.name).filter(Boolean).join(', ') ||
+          r?.subtitle ||
+          'Chart Artist';
+        return {
+          id: `saavn-${r.id}`,
+          title: decodeHtmlEntities(String(r.title)),
+          artist: decodeHtmlEntities(String(primaryArtists)),
+          album: decodeHtmlEntities(String(r?.more_info?.album || plData?.title || 'India Superhits Top 50')),
+          genre: String(r.language || 'Hindi').replace(/^[a-z]/, (c) => c.toUpperCase()),
+          duration: formatDuration(durSec),
+          durationSeconds: durSec,
+          coverUrl: art,
+          audioUrl: streamUrl,
+          source: 'jiosaavn' as const,
+          isFullTrack: true,
+          lyrics: '',
+          hypeCount: Math.max(700, 6200 - idx * 210),
+          likesCount: Math.max(250, 3100 - idx * 105),
+          year: Number(r?.more_info?.year || 2026),
+          isLiked: false,
+        } as Track;
+      })
+    );
+    return resolved.filter((t): t is Track => t !== null);
+  } catch {
+    return [];
+  }
+}
+
+function overlayHypeSignalsOnTracks(list: Track[]): Track[] {
+  return list.map((t) => {
+    const hit = hypeStoreMap.get(t.id);
+    if (!hit) return t;
+    return {
+      ...t,
+      hypeCount: Math.max(t.hypeCount, hit.hypeCount),
+      likesCount: Math.max(t.likesCount, hit.likesCount),
+    };
+  });
+}
+
+async function seedHypeStoreFromLiveCharts(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && hypeStoreMap.size >= 12 && now - hypeLastLiveSeedAt < 10 * 60_000) {
+    return;
+  }
+  if (hypeInitPromise) {
+    return hypeInitPromise;
+  }
+  hypeInitPromise = (async () => {
+    try {
+      const [dzTracks, audiusTracks, saavnTracks] = await Promise.all([
+        fetchDeezerGlobalChart(15),
+        fetchAudiusTrending(10),
+        fetchJioSaavnLiveChartPlaylist(8),
+      ]);
+      const combined = deduplicateTracks([...saavnTracks, ...dzTracks, ...audiusTracks]).slice(0, 26);
+      combined.forEach((t, idx) => {
+        const existing = hypeStoreMap.get(t.id);
+        const seededMomentum = Math.max(120, Math.round(t.hypeCount * 0.6) + (26 - idx) * 28);
+        if (!existing) {
+          const entry: HypeLeaderboardEntry = {
+            id: t.id,
+            track: t,
+            playsCount: Math.max(8, 36 - idx),
+            likesCount: Math.max(5, Math.round(t.likesCount / 55)),
+            hypeCount: t.hypeCount,
+            baseMomentum: seededMomentum,
+            liveScore: 0,
+            lastActivityAt: now - idx * 35_000,
+          };
+          entry.liveScore = computeLiveHypeScore(entry);
+          hypeStoreMap.set(t.id, entry);
+        } else {
+          // Gently keep live track metadata & external baseline updated without erasing listener signals
+          existing.baseMomentum = Math.max(existing.baseMomentum, seededMomentum);
+          if (t.coverUrl && !existing.track.coverUrl) existing.track.coverUrl = t.coverUrl;
+          existing.liveScore = computeLiveHypeScore(existing);
+        }
+      });
+      hypeLastLiveSeedAt = Date.now();
+      hypeStoreUpdatedAt = Date.now();
+      scheduleHypeStoreFlush();
+    } finally {
+      hypeInitPromise = null;
+    }
+  })();
+  return hypeInitPromise;
+}
+
+// Warm up live hype leaderboard on boot so first load is instant
+seedHypeStoreFromLiveCharts(false).catch(() => {});
+
+// Record live listener signal (play, like, unlike, hype) into shared server leaderboard
+app.post('/api/music/signal', async (req, res) => {
+  try {
+    await seedHypeStoreFromLiveCharts(false);
+    const action = String(req.body?.action || '').trim();
+    if (!['play', 'like', 'unlike', 'hype'].includes(action)) {
+      return res.status(400).json({ error: 'Invalid signal action' });
+    }
+    const cleanTrack = sanitizeIncomingTrack(req.body?.track);
+    if (!cleanTrack) {
+      return res.status(400).json({ error: 'Valid track payload is required' });
+    }
+
+    let entry = hypeStoreMap.get(cleanTrack.id);
+    if (!entry) {
+      // Also check same title+artist normalized key so previews & full streams accumulate unified momentum
+      const targetKey = `${cleanTrack.title.toLowerCase()}__${cleanTrack.artist.toLowerCase()}`;
+      for (const existing of hypeStoreMap.values()) {
+        if (`${existing.track.title.toLowerCase()}__${existing.track.artist.toLowerCase()}` === targetKey) {
+          entry = existing;
+          break;
+        }
       }
     }
 
-    const countryQueries: Record<string, string> = {
-      bd: 'Coke Studio Bangla Tahsan Pritom Hasan',
-      in: 'Arijit Singh Bollywood Hits 2026',
-      us: 'Billboard Hot 100 Pop Hits',
-      gb: 'UK Top 40 Indie Pop',
-      kr: 'K-Pop BTS NewJeans Stray Kids',
+    const now = Date.now();
+    if (!entry) {
+      entry = {
+        id: cleanTrack.id,
+        track: cleanTrack,
+        playsCount: 1,
+        likesCount: Math.max(0, cleanTrack.likesCount || 0),
+        hypeCount: Math.max(10, cleanTrack.hypeCount || 100),
+        baseMomentum: Math.max(120, Math.round((cleanTrack.hypeCount || 150) * 0.5)),
+        liveScore: 0,
+        lastActivityAt: now,
+      };
+    }
+
+    if (cleanTrack.isFullTrack && !entry.track.isFullTrack) {
+      entry.track = {
+        ...cleanTrack,
+        hypeCount: entry.hypeCount,
+        likesCount: entry.likesCount,
+      };
+    }
+
+    if (action === 'play') {
+      entry.playsCount += 1;
+      entry.hypeCount += 1;
+    } else if (action === 'like') {
+      entry.likesCount += 1;
+      entry.hypeCount += 2;
+    } else if (action === 'unlike') {
+      entry.likesCount = Math.max(0, entry.likesCount - 1);
+    } else if (action === 'hype') {
+      entry.hypeCount += 1;
+    }
+
+    entry.lastActivityAt = now;
+    entry.liveScore = computeLiveHypeScore(entry);
+    entry.track = {
+      ...entry.track,
+      hypeCount: entry.hypeCount,
+      likesCount: entry.likesCount,
     };
-    const q = countryQueries[country] || 'Top Hits 2026';
-    const [saavnTracks, itunesTracks, deezerTracks] = await Promise.all([
-      searchJioSaavn(q, 8),
-      searchItunes(q, 8),
-      searchDeezer(q, 6),
-    ]);
-    res.json({ tracks: deduplicateTracks([...saavnTracks, ...itunesTracks, ...deezerTracks]) });
+
+    hypeStoreMap.set(entry.id, entry);
+    hypeStoreTotalSignals += 1;
+    hypeStoreUpdatedAt = now;
+    scheduleHypeStoreFlush();
+
+    const ranked = mergeHypeLeaderboardEntries(Array.from(hypeStoreMap.values()));
+    const rankIndex = ranked.findIndex((x) => x.id === entry!.id);
+
+    res.json({
+      ok: true,
+      id: entry.id,
+      playsCount: entry.playsCount,
+      likesCount: entry.likesCount,
+      hypeCount: entry.hypeCount,
+      liveScore: entry.liveScore,
+      rank: rankIndex >= 0 ? rankIndex + 1 : ranked.length,
+      updatedAt: hypeStoreUpdatedAt,
+      totalSignals: hypeStoreTotalSignals,
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || 'Signal update failed' });
+  }
+});
+
+// Live shared community hype leaderboard
+app.get('/api/music/hype-leaderboard', async (req, res) => {
+  try {
+    const refreshLive = String(req.query.refresh || '') === '1';
+    await seedHypeStoreFromLiveCharts(refreshLive);
+
+    const ranked = mergeHypeLeaderboardEntries(Array.from(hypeStoreMap.values())).slice(0, 30);
+    const tracks: Track[] = ranked.map((e) => ({
+      ...e.track,
+      hypeCount: e.hypeCount,
+      likesCount: e.likesCount,
+    }));
+
+    res.json({
+      tracks,
+      entries: ranked.map((e, idx) => ({
+        rank: idx + 1,
+        id: e.id,
+        playsCount: e.playsCount,
+        likesCount: e.likesCount,
+        hypeCount: e.hypeCount,
+        liveScore: e.liveScore,
+        lastActivityAt: e.lastActivityAt,
+      })),
+      updatedAt: hypeStoreUpdatedAt,
+      totalSignals: hypeStoreTotalSignals,
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || 'Failed to load live hype leaderboard', tracks: [] });
+  }
+});
+
+// Live global & country charts powered by real streaming chart APIs
+app.get('/api/music/charts', async (req, res) => {
+  try {
+    const country = String(req.query.country || 'global').toLowerCase();
+    const forceRefresh = String(req.query.refresh || '') === '1';
+    const cacheKey = `charts-v2:${country}`;
+
+    if (!forceRefresh) {
+      const cached = getCachedApi<{ tracks: Track[]; updatedAt: number; sourceLabel: string; country: string }>(cacheKey);
+      if (cached && cached.tracks.length > 0) {
+        return res.json({
+          ...cached,
+          tracks: overlayHypeSignalsOnTracks(cached.tracks),
+        });
+      }
+    }
+
+    let rawTracks: Track[] = [];
+    let sourceLabel = 'Live Global Streaming Charts';
+
+    if (country === 'global') {
+      const [dzGlobal, audiusTrending, usApple] = await Promise.all([
+        fetchDeezerGlobalChart(20),
+        fetchAudiusTrending(10),
+        fetchItunesCountryChart('us', 'Pop', 10),
+      ]);
+      rawTracks = deduplicateTracks([...dzGlobal, ...audiusTrending, ...usApple]).slice(0, 25);
+      sourceLabel = 'Deezer Global Chart · Audius Trending · Apple Top Songs';
+    } else if (country === 'in') {
+      const [saavnChart, inApple] = await Promise.all([
+        fetchJioSaavnLiveChartPlaylist(18),
+        fetchItunesCountryChart('in', 'Bollywood & Indian Pop', 16),
+      ]);
+      rawTracks = deduplicateTracks([...saavnChart, ...inApple]).slice(0, 25);
+      sourceLabel = 'JioSaavn Superhits Top 50 · Apple Music India';
+    } else if (country === 'us') {
+      const [usApple, dzSearch] = await Promise.all([
+        fetchItunesCountryChart('us', 'US Pop & Hip-Hop', 22),
+        searchDeezer('US Top Pop 2026', 8),
+      ]);
+      rawTracks = deduplicateTracks([...usApple, ...dzSearch]).slice(0, 25);
+      sourceLabel = 'Apple Music US Top Songs Live Feed';
+    } else if (country === 'gb') {
+      const [gbApple, dzSearch] = await Promise.all([
+        fetchItunesCountryChart('gb', 'UK Chart', 22),
+        searchDeezer('UK Top 40 Hits', 8),
+      ]);
+      rawTracks = deduplicateTracks([...gbApple, ...dzSearch]).slice(0, 25);
+      sourceLabel = 'Apple Music UK Top Songs Live Feed';
+    } else if (country === 'kr') {
+      const [krDeezer, krYt, krItunes] = await Promise.all([
+        fetchDeezerPlaylistTracks('15927738583', 'K-Pop', 20),
+        searchYouTubeTracks('K-Pop chart hot hits 2026', 6),
+        searchItunes('K-Pop BTS NewJeans aespa SEVENTEEN', 6),
+      ]);
+      rawTracks = deduplicateTracks([...krDeezer, ...krItunes, ...krYt]).slice(0, 25);
+      sourceLabel = 'Deezer South Korea Top 50 · YouTube K-Pop Live';
+    } else if (country === 'bd') {
+      const bdQueries = [
+        'Coke Studio Bangla trending hits',
+        'Bengali new songs 2026 Pritom Hasan Tahsan',
+        'Bangla top romantic acoustic hits',
+      ];
+      const [saavnBd1, saavnBd2, ytBd, itunesBd] = await Promise.all([
+        searchJioSaavn(bdQueries[0], 8),
+        searchJioSaavn(bdQueries[1], 8),
+        searchYouTubeTracks('Bangla trending song Coke Studio Bangla Pritom Hasan', 8),
+        searchItunes('Coke Studio Bangla Tahsan Pritom Hasan', 6),
+      ]);
+      rawTracks = deduplicateTracks([...saavnBd1, ...saavnBd2, ...itunesBd, ...ytBd]).slice(0, 25);
+      sourceLabel = 'JioSaavn Bengali Live · YouTube Bangla Trending';
+    } else {
+      const [dzGlobal, saavnTop] = await Promise.all([
+        fetchDeezerGlobalChart(15),
+        searchJioSaavn('Top Hits 2026', 8),
+      ]);
+      rawTracks = deduplicateTracks([...dzGlobal, ...saavnTop]).slice(0, 25);
+      sourceLabel = 'Global Multi-Source Live Charts';
+    }
+
+    const updatedAt = Date.now();
+    const payload = {
+      country,
+      sourceLabel,
+      updatedAt,
+      tracks: overlayHypeSignalsOnTracks(rawTracks),
+    };
+    if (rawTracks.length > 0) {
+      setCachedApi(cacheKey, payload, 4 * 60_000);
+    }
+    res.json(payload);
   } catch (error: any) {
     console.error('Charts Error:', error);
     res.status(500).json({ error: error.message || 'Failed to load global charts' });
   }
 });
 
-// Live lyrics lookup with clean YouTube title stripping
+function formatLrcTimestamp(ms: number): string {
+  const safeMs = Math.max(0, Math.floor(ms));
+  const totalSec = Math.floor(safeMs / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  const centis = Math.floor((safeMs % 1000) / 10);
+  return `[${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(centis).padStart(2, '0')}]`;
+}
+
+async function fetchJioSaavnLyrics(rawTrackId: string, artist: string, title: string): Promise<string> {
+  try {
+    let saavnId = rawTrackId.startsWith('saavn-') ? rawTrackId.replace(/^saavn-/, '') : '';
+    if (!saavnId) {
+      const searchUrl = `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&cc=in&includeMetaTags=1&q=${encodeURIComponent(
+        `${artist} ${title}`
+      )}`;
+      const res = await fetchWithTimeout(searchUrl, 4000);
+      if (res.ok) {
+        const data = await res.json();
+        const hit = Array.isArray(data?.results)
+          ? data.results.find((r: any) => String(r?.has_lyrics) === 'true') || data.results[0]
+          : null;
+        if (hit?.id && String(hit.has_lyrics) === 'true') {
+          saavnId = String(hit.id);
+        }
+      }
+    }
+    if (!saavnId) return '';
+    const lyrUrl = `https://www.jiosaavn.com/api.php?__call=lyrics.getLyrics&lyrics_id=${encodeURIComponent(
+      saavnId
+    )}&_format=json&_marker=0&ctx=web6dot0`;
+    const lyrRes = await fetchWithTimeout(lyrUrl, 4000);
+    if (!lyrRes.ok) return '';
+    const lyrData = await lyrRes.json();
+    const rawLyrics = typeof lyrData?.lyrics === 'string' ? lyrData.lyrics : '';
+    if (!rawLyrics) return '';
+    return decodeHtmlEntities(rawLyrics.replace(/<br\s*\/?>/gi, '\n').replace(/<\/?[^>]+(>|$)/g, '')).trim();
+  } catch {
+    return '';
+  }
+}
+
+async function fetchYouTubeCaptionLyrics(
+  youtubeIdHint: string,
+  artist: string,
+  title: string
+): Promise<{ plain: string; synced: string }> {
+  try {
+    let videoId = youtubeIdHint.trim();
+    if (!videoId) {
+      const ytHits = await searchYouTubeTracks(`${artist} ${title} lyrics`, 2);
+      videoId = ytHits[0]?.youtubeId || '';
+    }
+    if (!videoId) return { plain: '', synced: '' };
+
+    const watchRes = await fetchWithTimeout(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`, 4500);
+    if (!watchRes.ok) return { plain: '', synced: '' };
+    const html = await watchRes.text();
+    const markerIdx = html.indexOf('"captionTracks":[');
+    if (markerIdx === -1) return { plain: '', synced: '' };
+    const arrStart = markerIdx + '"captionTracks":'.length;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let arrEnd = -1;
+    for (let i = arrStart; i < html.length && i < arrStart + 40000; i++) {
+      const ch = html[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\' && inString) {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = !inString;
+        continue;
+      }
+      if (!inString) {
+        if (ch === '[') depth += 1;
+        else if (ch === ']') {
+          depth -= 1;
+          if (depth === 0) {
+            arrEnd = i + 1;
+            break;
+          }
+        }
+      }
+    }
+    if (arrEnd === -1) return { plain: '', synced: '' };
+
+    const tracks = JSON.parse(html.slice(arrStart, arrEnd));
+    if (!Array.isArray(tracks) || tracks.length === 0) return { plain: '', synced: '' };
+    const chosen =
+      tracks.find((t: any) => t?.kind !== 'asr' && /^bn|^en|^hi/i.test(String(t?.languageCode || ''))) ||
+      tracks.find((t: any) => t?.kind !== 'asr') ||
+      tracks[0];
+    if (!chosen?.baseUrl) return { plain: '', synced: '' };
+
+    const capUrl = new URL(String(chosen.baseUrl));
+    capUrl.searchParams.set('fmt', 'json3');
+    const capRes = await fetchWithTimeout(capUrl.toString(), 4000);
+    if (!capRes.ok) return { plain: '', synced: '' };
+    const capData = await capRes.json();
+    const events = Array.isArray(capData?.events) ? capData.events : [];
+
+    const lrcLines: string[] = [];
+    const plainLines: string[] = [];
+    for (const ev of events) {
+      if (!Array.isArray(ev?.segs) || typeof ev?.tStartMs !== 'number') continue;
+      const lineText = ev.segs
+        .map((s: any) => String(s?.utf8 || ''))
+        .join('')
+        .replace(/\n+/g, ' ')
+        .trim();
+      if (!lineText || /^\[?(music|applause|laughter|♪)\]?$/i.test(lineText)) continue;
+      lrcLines.push(`${formatLrcTimestamp(ev.tStartMs)} ${lineText}`);
+      plainLines.push(lineText);
+    }
+    if (plainLines.length < 3) return { plain: '', synced: '' };
+    return {
+      synced: lrcLines.join('\n'),
+      plain: plainLines.join('\n'),
+    };
+  } catch {
+    return { plain: '', synced: '' };
+  }
+}
+
+async function fetchWebGroundedLyrics(artist: string, title: string): Promise<string> {
+  if (!ai) return '';
+  const models = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  const prompt =
+    `Find and provide the complete, authentic lyrics for the song "${title}" by "${artist}". ` +
+    `Use the original language of the song (for example Bengali, Hindi, English, Arabic, Korean, etc.). ` +
+    `Format cleanly with line breaks separating verses and choruses. Do not include any preamble, apology, URL links, or commentary—only output the lyrics themselves. ` +
+    `If this specific recording is purely instrumental with zero sung vocals anywhere, output: "Instrumental composition — listen and feel the melody, rhythm, and studio textures of ${title} by ${artist}."`;
+
+  for (const model of models) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9500);
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          abortSignal: controller.signal,
+          tools: [{ googleSearch: {} }],
+        },
+      });
+      const text = (response.text ?? '').trim();
+      if (text && text.length > 20) {
+        return text;
+      }
+    } catch {
+      // try next model cleanly
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return '';
+}
+
+// Guaranteed Multi-Layer Lyrics Engine (LRCLIB + JioSaavn + Lyrics.ovh + Lyrist + YouTube Captions + Web Search Grounding)
 app.get('/api/music/lyrics', async (req, res) => {
   try {
     const rawArtist = String(req.query.artist || '').trim();
     const rawTitle = String(req.query.title || '').trim();
+    const trackId = String(req.query.trackId || '').trim();
+    const youtubeIdHint = String(req.query.youtubeId || '').trim();
     if (!rawArtist || !rawTitle) {
-      return res.json({ lyrics: '' });
+      return res.json({ lyrics: '', syncedLyrics: '' });
     }
     const cleaned = cleanLyricsQuery(rawTitle, rawArtist);
-    const url = `https://api.lyrics.ovh/v1/${encodeURIComponent(cleaned.artist)}/${encodeURIComponent(
-      cleaned.title
-    )}`;
-    const lyricsRes = await fetchWithTimeout(url, 3500);
-    if (!lyricsRes.ok) {
-      return res.json({ lyrics: '' });
+    const cacheKey = `lyrics:v2:${cleaned.artist.toLowerCase()}::${cleaned.title.toLowerCase()}`;
+    const cached = getCachedApi<{ lyrics: string; syncedLyrics: string }>(cacheKey);
+    if (cached) {
+      return res.json(cached);
     }
-    const data = await lyricsRes.json();
-    res.json({ lyrics: typeof data?.lyrics === 'string' ? data.lyrics.trim() : '' });
+
+    let plainLyrics = '';
+    let syncedLyrics = '';
+
+    // Layer 1: LRCLIB synced Karaoke timestamps + plain lyrics
+    try {
+      const lrclibUrl = `https://lrclib.net/api/get?artist_name=${encodeURIComponent(
+        cleaned.artist
+      )}&track_name=${encodeURIComponent(cleaned.title)}`;
+      const lrcRes = await fetchWithTimeout(lrclibUrl, 3800);
+      if (lrcRes.ok) {
+        const lrcData = await lrcRes.json();
+        syncedLyrics = typeof lrcData?.syncedLyrics === 'string' ? lrcData.syncedLyrics.trim() : '';
+        plainLyrics = typeof lrcData?.plainLyrics === 'string' ? lrcData.plainLyrics.trim() : '';
+      }
+      if (!syncedLyrics && !plainLyrics) {
+        const queries = [`${cleaned.title} ${cleaned.artist}`, cleaned.title];
+        for (const q of queries) {
+          const searchUrl = `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`;
+          const searchRes = await fetchWithTimeout(searchUrl, 3800);
+          if (searchRes.ok) {
+            const hits = await searchRes.json();
+            if (Array.isArray(hits) && hits.length > 0) {
+              const best = hits.find((h: any) => h?.syncedLyrics) || hits[0];
+              syncedLyrics = typeof best?.syncedLyrics === 'string' ? best.syncedLyrics.trim() : '';
+              plainLyrics = typeof best?.plainLyrics === 'string' ? best.plainLyrics.trim() : '';
+              if (syncedLyrics || plainLyrics) break;
+            }
+          }
+        }
+      }
+    } catch {
+      // continue waterfall
+    }
+
+    // Layer 2 & 3: Parallel JioSaavn Lyrics (huge for Bangla/Hindi), lyrics.ovh, & Lyrist
+    if (!plainLyrics && !syncedLyrics) {
+      const [saavnLyr, ovhLyr, lyristLyr] = await Promise.all([
+        fetchJioSaavnLyrics(trackId, cleaned.artist, cleaned.title),
+        fetchWithTimeout(
+          `https://api.lyrics.ovh/v1/${encodeURIComponent(cleaned.artist)}/${encodeURIComponent(cleaned.title)}`,
+          3500
+        )
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => (typeof d?.lyrics === 'string' ? d.lyrics.trim() : ''))
+          .catch(() => ''),
+        fetchWithTimeout(
+          `https://lyrist.vercel.app/api/${encodeURIComponent(cleaned.title)}/${encodeURIComponent(cleaned.artist)}`,
+          3500
+        )
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => (typeof d?.lyrics === 'string' ? d.lyrics.trim() : ''))
+          .catch(() => ''),
+      ]);
+      plainLyrics = saavnLyr || lyristLyr || ovhLyr || '';
+    }
+
+    // Layer 4: YouTube Video TimedText Captions (gives timestamped synced lyrics when available!)
+    if (!syncedLyrics) {
+      const ytCap = await fetchYouTubeCaptionLyrics(youtubeIdHint, cleaned.artist, cleaned.title);
+      if (ytCap.synced) syncedLyrics = ytCap.synced;
+      if (!plainLyrics && ytCap.plain) plainLyrics = ytCap.plain;
+    }
+
+    // Layer 5: Gemini Web-Grounded Real Lyrics Lookup (covers rare regional/Bangla/indie releases)
+    if (!plainLyrics && !syncedLyrics) {
+      plainLyrics = await fetchWebGroundedLyrics(cleaned.artist, cleaned.title);
+    }
+
+    const cleanPlain = (
+      plainLyrics || syncedLyrics.replace(/\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/g, '')
+    ).trim();
+
+    const result = {
+      lyrics:
+        cleanPlain ||
+        `${cleaned.title} — ${cleaned.artist}\n\n(No published lyric sheet was available for this instrumental/live recording — enjoy the studio sound, equalizer, and ambient mixer.)`,
+      syncedLyrics,
+    };
+
+    if (cleanPlain || syncedLyrics) {
+      setCachedApi(cacheKey, result, 30 * 60_000);
+    }
+    res.json(result);
   } catch {
-    res.json({ lyrics: '' });
+    res.json({ lyrics: '', syncedLyrics: '' });
+  }
+});
+
+// Whole-Site Dynamic Translation Endpoint for Any World Language
+app.post('/api/translate-batch', async (req, res) => {
+  try {
+    const { targetLangCode, targetLangName, texts } = req.body || {};
+    if (!targetLangCode || !Array.isArray(texts) || texts.length === 0) {
+      return res.json({ translations: [] });
+    }
+    const items = texts.slice(0, 60).map((t: any) => String(t ?? ''));
+    if (!ai) {
+      return res.status(400).json({
+        error: 'Gemini API key is not configured for live website translation.',
+        translations: items,
+      });
+    }
+
+    const cacheKey = `i18n:${targetLangCode}:${items.join('|').slice(0, 220)}:${items.length}`;
+    const cached = getCachedApi<string[]>(cacheKey);
+    if (cached && cached.length === items.length) {
+      return res.json({ translations: cached });
+    }
+
+    const numberedInput = items.map((t, i) => `${i}: ${JSON.stringify(t)}`).join('\n');
+    const prompt =
+      `Translate every UI text string below accurately and naturally into ${targetLangName || targetLangCode} (ISO code: ${targetLangCode}). ` +
+      `Rules: Keep "ZUNELORA" unchanged, preserve numbers/symbols/emojis/timecodes (like "15m", "60Hz", "+3dB"), keep UI button labels concise, and return an array of strings with the EXACT SAME length (${items.length}) in exact matching order.\n\n` +
+      numberedInput;
+
+    const rawJson = await generateWithModelFallback(prompt, {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    });
+    const parsed = JSON.parse(rawJson);
+    const translations = Array.isArray(parsed)
+      ? items.map((orig, i) => (typeof parsed[i] === 'string' && parsed[i].trim() ? parsed[i] : orig))
+      : items;
+
+    setCachedApi(cacheKey, translations, 60 * 60_000);
+    res.json({ translations });
+  } catch (error: any) {
+    console.error('Translate Batch Error:', error);
+    const fallback = Array.isArray(req.body?.texts) ? req.body.texts : [];
+    res.json({ translations: fallback });
+  }
+});
+
+// Live Lyrics Translator & Song Meaning Explainer
+app.post('/api/music/translate-lyrics', async (req, res) => {
+  try {
+    const title = String(req.body?.title || '').trim();
+    const artist = String(req.body?.artist || '').trim();
+    const rawLyrics = String(req.body?.lyrics || '').trim();
+    const targetLangCode = String(req.body?.targetLangCode || 'bn').trim();
+    const targetLangName = String(req.body?.targetLangName || 'Bengali').trim();
+
+    if (!rawLyrics) {
+      return res.status(400).json({ error: 'No lyrics provided to translate.' });
+    }
+    if (!ai) {
+      return res.status(400).json({
+        error: 'Gemini API key is not configured for live lyrics translation.',
+      });
+    }
+
+    const lines = rawLyrics
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(0, 90);
+
+    const cacheKey = `lyrtr:v1:${targetLangCode}:${title.toLowerCase()}::${artist.toLowerCase()}:${lines.length}`;
+    const cached = getCachedApi<{ summary: string; translatedLines: string[] }>(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    const numbered = lines.map((l, i) => `${i}: ${l}`).join('\n');
+    const prompt =
+      `You are a poetic music translator and lyric interpreter.\n` +
+      `Song: "${title}" by "${artist}".\n` +
+      `Target Language: ${targetLangName} (ISO: ${targetLangCode}).\n\n` +
+      `1. Write a concise 1–2 sentence emotional meaning summary of this song in ${targetLangName}.\n` +
+      `2. Translate EVERY numbered lyric line below faithfully and poetically into ${targetLangName}, returning an array of strings with the EXACT SAME length (${lines.length}) in exact order.\n\n` +
+      numbered;
+
+    const rawJson = await generateWithModelFallback(
+      prompt,
+      {
+        type: Type.OBJECT,
+        properties: {
+          summary: { type: Type.STRING },
+          translatedLines: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+        },
+        required: ['summary', 'translatedLines'],
+      },
+      15000
+    );
+
+    const parsed = JSON.parse(rawJson);
+    const summary = typeof parsed?.summary === 'string' ? parsed.summary.trim() : '';
+    const translatedLines = Array.isArray(parsed?.translatedLines)
+      ? lines.map((orig, i) =>
+          typeof parsed.translatedLines[i] === 'string' && parsed.translatedLines[i].trim()
+            ? parsed.translatedLines[i].trim()
+            : orig
+        )
+      : lines;
+
+    const payload = { summary, translatedLines };
+    setCachedApi(cacheKey, payload, 60 * 60_000);
+    res.json(payload);
+  } catch (error: any) {
+    console.error('Translate Lyrics Error:', error);
+    res.status(500).json({
+      error: parseGeminiErrorMessage(error?.message || 'Could not translate lyrics right now.'),
+    });
+  }
+});
+
+// Universal Multilingual Voice Search Transcription (Supports Bangla, English, Hindi, Arabic, K-Pop, etc.)
+app.post('/api/music/voice-transcribe', async (req, res) => {
+  try {
+    const { audioBase64, mimeType, languageHint } = req.body || {};
+    if (!audioBase64 || typeof audioBase64 !== 'string') {
+      return res.status(400).json({ error: 'No audio recording was received.' });
+    }
+    if (!ai) {
+      return res.status(400).json({
+        error: 'Gemini API key is not configured. Add GEMINI_API_KEY in Settings > Secrets.',
+      });
+    }
+
+    const rawBase64 = audioBase64.includes(',') ? audioBase64.split(',')[1] : audioBase64;
+    if (!rawBase64 || rawBase64.length < 100) {
+      return res.status(400).json({ error: 'Audio clip was empty. Please speak clearly.' });
+    }
+
+    const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+    const hintText =
+      languageHint && languageHint !== 'auto'
+        ? `Preferred language hint: ${languageHint}, though the speaker may mix languages or name global artists.`
+        : 'The speaker may speak in Bengali (Bangla), English, Hindi, Urdu, Arabic, Korean, Japanese, Spanish, or mixed languages.';
+
+    const promptText =
+      `Transcribe the user's spoken music search query accurately into plain text. ` +
+      `${hintText} ` +
+      `Preserve exact song titles, lyrics lines, or artist names in their natural script or spelling. ` +
+      `Return ONLY the transcribed query text with no quotes, no markdown, and no explanation. ` +
+      `If only silence or background noise is audible with zero speech, return exactly SILENCE.`;
+
+    const models = ['gemini-3.5-transcribe', 'gemini-4-hydrogen'];
+    let transcript = '';
+    let lastError: any = null;
+
+    for (const model of models) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 14000);
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: cleanMime,
+                  data: rawBase64,
+                },
+              },
+              { text: promptText },
+            ],
+          },
+          config: {
+            abortSignal: controller.signal,
+          },
+        });
+        transcript = (response.text ?? '').trim();
+        if (transcript) break;
+      } catch (err: any) {
+        lastError = err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!transcript && lastError) {
+      throw lastError;
+    }
+
+    const cleaned = transcript
+      .replace(/^["'“”]+|["'“”]+$/g, '')
+      .replace(/\.+$/, '')
+      .trim();
+
+    if (!cleaned || /^SILENCE$/i.test(cleaned)) {
+      return res.json({ text: '' });
+    }
+
+    res.json({ text: cleaned });
+  } catch (error: any) {
+    console.error('Voice Transcribe Error:', error);
+    res.status(500).json({
+      error: parseGeminiErrorMessage(error?.message || 'Could not transcribe voice recording.'),
+    });
   }
 });
 
@@ -928,7 +2094,7 @@ app.post('/api/ai-dj', async (req, res) => {
     }
 
     const rawText = await generateWithModelFallback(
-      `You are GlobalBeat AI Music Curator. Recommend 6 real, well-known songs matching the user request: "${prompt}" and mood: "${mood}". Return real existing song titles and real artist names so our streaming engine can find and play them.`,
+      `You are ZUNELORA AI Music Curator. Recommend 6 real, well-known songs matching the user request: "${prompt}" and mood: "${mood}". Return real existing song titles and real artist names so our streaming engine can find and play them.`,
       {
         type: Type.ARRAY,
         items: {
@@ -950,11 +2116,18 @@ app.post('/api/ai-dj', async (req, res) => {
       suggestions.slice(0, 6).map(async (item, idx) => {
         const q = `${item.title} ${item.artist}`;
         const [saavnHits, scHits, itunesHits] = await Promise.all([
-          searchJioSaavn(q, 2),
-          searchSoundCloud(q, 2),
-          searchItunes(q, 2),
+          searchJioSaavn(q, 5),
+          searchSoundCloud(q, 4),
+          searchItunes(q, 5),
         ]);
-        const match = saavnHits[0] || scHits[0] || itunesHits[0];
+        const scoredPool = [...saavnHits, ...scHits, ...itunesHits]
+          .map((t) => ({ track: t, score: scoreTrackMatch(t, item.title, item.artist) }))
+          .sort((a, b) => b.score - a.score);
+        let match = scoredPool.find((c) => c.score >= 0.75)?.track;
+        if (!match) {
+          const ytHits = await searchYouTubeTracks(q, 2);
+          match = ytHits[0] || itunesHits[0];
+        }
         if (match) {
           return {
             ...match,
@@ -971,6 +2144,179 @@ app.post('/api/ai-dj', async (req, res) => {
   } catch (error: any) {
     console.error('AI DJ Error:', error);
     res.status(500).json({ error: parseGeminiErrorMessage(error?.message || 'Failed to generate AI DJ playlist') });
+  }
+});
+
+const ZUNELORA_HOUSE_ARTIST_ART: Record<string, string> = {
+  'kaelen vey': '/src/assets/images/cover_midnight_vinyl_1796479487604.jpg',
+  'nori & tape': '/src/assets/images/cover_lofi_rain_1796479488137.jpg',
+  'maren solis': '/src/assets/images/cover_acoustic_gold_1796479488294.jpg',
+};
+
+function isValidArtistPortraitUrl(url: unknown): url is string {
+  if (typeof url !== 'string' || !url.startsWith('http')) return false;
+  if (url.includes('/artist//') || url.includes('d41d8cd98f00b204e9800998ecf8427e')) return false;
+  return true;
+}
+
+async function fetchArtistHdPortrait(rawName: string): Promise<{ name: string; portraitUrl: string }> {
+  const cleanName = String(rawName || '')
+    .split(/,|;|\bfeat\.?\b|\bft\.?\b/i)[0]
+    .replace(/\s*-\s*Topic$/i, '')
+    .replace(/VEVO$/i, '')
+    .trim()
+    .slice(0, 120);
+
+  if (!cleanName || cleanName.length < 2 || /unknown artist|local device/i.test(cleanName)) {
+    return { name: cleanName || 'Artist', portraitUrl: '' };
+  }
+
+  const lower = cleanName.toLowerCase();
+  if (ZUNELORA_HOUSE_ARTIST_ART[lower]) {
+    return { name: cleanName, portraitUrl: ZUNELORA_HOUSE_ARTIST_ART[lower] };
+  }
+
+  const cacheKey = `artist-portrait:${lower}`;
+  const cached = getCachedApi<{ name: string; portraitUrl: string }>(cacheKey);
+  if (cached) return cached;
+
+  let portraitUrl = '';
+  let resolvedName = cleanName;
+
+  // 1. Primary: Deezer Artist Search API returns crisp 1000x1000 HD artist portraits (picture_xl)
+  try {
+    const res = await fetchWithTimeout(
+      `https://api.deezer.com/search/artist?q=${encodeURIComponent(cleanName)}&limit=6`,
+      4500
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const artists = Array.isArray(data?.data) ? data.data : [];
+      const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9\u0980-\u09FF]+/g, ' ').trim();
+      const targetNorm = normalize(cleanName);
+
+      interface ScoredArtistCandidate {
+        name: string;
+        url: string;
+        score: number;
+      }
+
+      const scored: ScoredArtistCandidate[] = artists
+        .map((a: any): ScoredArtistCandidate | null => {
+          const candUrl = a.picture_xl || a.picture_big || a.picture_medium || '';
+          if (!isValidArtistPortraitUrl(candUrl)) return null;
+          const aName = String(a.name || '').trim();
+          const aNorm = normalize(aName);
+          if (!aNorm) return null;
+
+          let score = 0;
+          if (aNorm === targetNorm) score += 1000;
+          else if (aNorm.startsWith(targetNorm) || targetNorm.startsWith(aNorm)) score += 450;
+          else if (aNorm.includes(targetNorm) || targetNorm.includes(aNorm)) score += 260;
+
+          if (/\b(tribute|karaoke|parody|cover|type beat|instrumental)\b/i.test(aName)) {
+            score -= 900;
+          }
+          const fans = Math.max(10, Number(a.nb_fan || 10));
+          score += Math.round(Math.log10(fans) * 45);
+          return { name: aName, url: candUrl, score };
+        })
+        .filter((x: ScoredArtistCandidate | null): x is ScoredArtistCandidate => x !== null)
+        .sort((a: ScoredArtistCandidate, b: ScoredArtistCandidate) => b.score - a.score);
+
+      if (scored[0] && scored[0].score > 0) {
+        portraitUrl = scored[0].url;
+        resolvedName = scored[0].name;
+      }
+    }
+  } catch {
+    // ignore and try fallback
+  }
+
+  // 2. Fallback: clean official single/album art from iTunes if Deezer lacks a portrait photo
+  if (!portraitUrl) {
+    try {
+      const itunesTracks = await searchItunes(cleanName, 6);
+      const cleanTrack = itunesTracks.find((t) => isCleanOfficialArtistTrack(t, cleanName) && t.coverUrl);
+      if (cleanTrack?.coverUrl) {
+        portraitUrl = cleanTrack.coverUrl;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const result = { name: resolvedName, portraitUrl };
+  setCachedApi(cacheKey, result, portraitUrl ? 12 * 3600_000 : 15 * 60_000);
+  return result;
+}
+
+// Single Artist HD Portrait (+ optional clean official catalog tracks for Hero Spotlight)
+app.get('/api/music/artist-portrait', async (req, res) => {
+  try {
+    const name = String(req.query.name || '').trim().slice(0, 120);
+    const withTracks = String(req.query.withTracks || '') === '1';
+    if (!name || name.length < 2) {
+      return res.json({ name: '', portraitUrl: '', topTracks: [] });
+    }
+
+    const portraitPromise = fetchArtistHdPortrait(name);
+    const tracksPromise = withTracks
+      ? (async (): Promise<Track[]> => {
+          const trackCacheKey = `artist-clean-tracks:${name.toLowerCase()}`;
+          const hit = getCachedApi<Track[]>(trackCacheKey);
+          if (hit) return hit;
+
+          const [saavn, deezer, itunes] = await Promise.all([
+            searchJioSaavn(name, 8),
+            searchDeezer(name, 8),
+            searchItunes(name, 8),
+          ]);
+          const merged = deduplicateTracks([...saavn, ...deezer, ...itunes]);
+          const clean = merged.filter((t) => isCleanOfficialArtistTrack(t, name)).slice(0, 12);
+          setCachedApi(trackCacheKey, clean, 10 * 60_000);
+          return clean;
+        })()
+      : Promise.resolve<Track[]>([]);
+
+    const [portrait, topTracks] = await Promise.all([portraitPromise, tracksPromise]);
+    res.json({
+      name: portrait.name,
+      portraitUrl: portrait.portraitUrl,
+      topTracks,
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || 'Artist portrait lookup failed', portraitUrl: '', topTracks: [] });
+  }
+});
+
+// Batch Artist Portraits (resolves Voices You Follow & Creator Picker photos cleanly)
+app.post('/api/music/artist-portraits', async (req, res) => {
+  try {
+    const rawNames = Array.isArray(req.body?.names) ? req.body.names : [];
+    const uniqueNames: string[] = Array.from(
+      new Set<string>(
+        rawNames
+          .map((n: unknown) => String(n || '').trim().slice(0, 120))
+          .filter((n: string) => n.length >= 2)
+      )
+    ).slice(0, 30);
+
+    const resolved = await Promise.all(
+      uniqueNames.map(async (name: string) => {
+        const result = await fetchArtistHdPortrait(name);
+        return [name, result.portraitUrl] as const;
+      })
+    );
+
+    const portraits: Record<string, string> = {};
+    for (const [name, url] of resolved) {
+      if (url) portraits[name] = url;
+    }
+
+    res.json({ portraits });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || 'Batch artist portrait lookup failed', portraits: {} });
   }
 });
 
@@ -1035,16 +2381,30 @@ app.get('/api/music/creators', async (req, res) => {
       pushCreator(primary, t.genre || 'Streaming Artist', 'Global Stream', `Known for "${t.title}"`, t.coverUrl);
     }
 
-    res.json({ creators: creators.slice(0, 12) });
+    const sliced = creators.slice(0, 12);
+    const enrichedCreators = await Promise.all(
+      sliced.map(async (cr) => {
+        const hd = await fetchArtistHdPortrait(cr.name);
+        return {
+          ...cr,
+          avatarUrl: hd.portraitUrl || cr.avatarUrl,
+        };
+      })
+    );
+
+    res.json({ creators: enrichedCreators });
   } catch (error: any) {
     res.status(500).json({ error: error.message || 'Creator search failed', creators: [] });
   }
 });
 
-// Personalized Home Feed Builder based on User's Selected Creators & Categories
+// Personalized Home Feed Builder based on live taste, recent listening & time of day
 app.get('/api/music/for-you', async (req, res) => {
   try {
     const rawQueries = String(req.query.queries || '').trim();
+    const seed = Math.max(0, Number(req.query.seed || 0) || 0);
+    const forceRefresh = String(req.query.refresh || '') === '1';
+
     const queryList = rawQueries
       ? rawQueries
           .split('||')
@@ -1053,21 +2413,281 @@ app.get('/api/music/for-you', async (req, res) => {
           .slice(0, 4)
       : ['Global Top Hits 2026', 'Coke Studio Bangla'];
 
-    const perQuery = await Promise.all(
-      queryList.map(async (q) => {
-        const [saavn, sc, itunes] = await Promise.all([
-          searchJioSaavn(q, 3),
-          searchSoundCloud(q, 3),
-          searchItunes(q, 3),
-        ]);
-        return [...saavn, ...sc, ...itunes];
-      })
-    );
+    const cacheKey = `for-you:${queryList.join('||').toLowerCase()}:${seed % 4}`;
+    if (!forceRefresh) {
+      const cached = getCachedApi<{ tracks: Track[]; updatedAt: number }>(cacheKey);
+      if (cached && cached.tracks.length > 0) {
+        return res.json({
+          ...cached,
+          tracks: overlayHypeSignalsOnTracks(cached.tracks),
+        });
+      }
+    }
 
-    const tracks = deduplicateTracks(perQuery.flat()).slice(0, 18);
-    res.json({ tracks });
+    const [perQuery, audiusPulse] = await Promise.all([
+      Promise.all(
+        queryList.map(async (q) => {
+          const [saavn, sc, itunes, deezer, audius] = await Promise.all([
+            searchJioSaavn(q, 4),
+            searchSoundCloud(q, 3),
+            searchItunes(q, 3),
+            searchDeezer(q, 3),
+            searchAudius(q, 3),
+          ]);
+          return [...saavn, ...sc, ...audius, ...deezer, ...itunes];
+        })
+      ),
+      seed % 2 === 1 ? fetchAudiusTrending(6) : fetchDeezerGlobalChart(6),
+    ]);
+
+    const pool = deduplicateTracks([...perQuery.flat(), ...audiusPulse]);
+    // Gentle deterministic rotation for variety on continuous updates while keeping top picks prominent
+    let finalTracks = pool.slice(0, 20);
+    if (seed > 0 && finalTracks.length > 6) {
+      const topPinned = finalTracks.slice(0, 3);
+      const rotatable = finalTracks.slice(3);
+      const shift = (seed * 2) % rotatable.length;
+      finalTracks = [...topPinned, ...rotatable.slice(shift), ...rotatable.slice(0, shift)];
+    }
+
+    const updatedAt = Date.now();
+    const resultTracks = overlayHypeSignalsOnTracks(finalTracks.slice(0, 18));
+    setCachedApi(cacheKey, { tracks: resultTracks, updatedAt }, 3 * 60_000);
+    res.json({ tracks: resultTracks, updatedAt });
   } catch (error: any) {
     res.status(500).json({ error: error.message || 'Failed to build personalized feed', tracks: [] });
+  }
+});
+
+// =========================================================================
+// Live Listening Party / Jam Sync Rooms (Share Link & Sync Friends Playback)
+// =========================================================================
+interface JamRoomEntry {
+  code: string;
+  hostName: string;
+  track: Track | null;
+  isPlaying: boolean;
+  position: number;
+  updatedAt: number;
+  reactions: Array<{ id: string; emoji: string; user: string; at: number }>;
+  queue: Track[];
+  messages: Array<{ id: string; user: string; text: string; at: number }>;
+}
+
+const jamRooms = new Map<string, JamRoomEntry>();
+
+function pruneExpiredJamRooms() {
+  const cutoff = Date.now() - 4 * 3600_000;
+  for (const [k, room] of jamRooms.entries()) {
+    if (room.updatedAt < cutoff) jamRooms.delete(k);
+  }
+  while (jamRooms.size > 150) {
+    const first = jamRooms.keys().next().value;
+    if (first) jamRooms.delete(first);
+    else break;
+  }
+}
+
+app.post('/api/jam/create', (req, res) => {
+  pruneExpiredJamRooms();
+  const hostName = String(req.body?.hostName || 'Listener').trim().slice(0, 40) || 'Listener';
+  const track = req.body?.track && typeof req.body.track === 'object' ? (req.body.track as Track) : null;
+  const position = Math.max(0, Number(req.body?.position || 0));
+  const isPlaying = Boolean(req.body?.isPlaying);
+  const code = Math.random().toString(36).substring(2, 8).toUpperCase();
+
+  const room: JamRoomEntry = {
+    code,
+    hostName,
+    track,
+    isPlaying,
+    position,
+    updatedAt: Date.now(),
+    reactions: [],
+    queue: [],
+    messages: [],
+  };
+  jamRooms.set(code, room);
+  res.json({ room });
+});
+
+app.get('/api/jam/:code', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const room = jamRooms.get(code);
+  if (!room) {
+    return res.status(404).json({ error: 'Jam room not found or expired.' });
+  }
+  res.json({ room });
+});
+
+app.post('/api/jam/:code/sync', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const room = jamRooms.get(code);
+  if (!room) {
+    return res.status(404).json({ error: 'Jam room not found or expired.' });
+  }
+  if (req.body?.track && typeof req.body.track === 'object') {
+    room.track = req.body.track as Track;
+  }
+  if (typeof req.body?.isPlaying === 'boolean') {
+    room.isPlaying = req.body.isPlaying;
+  }
+  if (typeof req.body?.position === 'number' && Number.isFinite(req.body.position)) {
+    room.position = Math.max(0, req.body.position);
+  }
+  room.updatedAt = Date.now();
+  res.json({ room });
+});
+
+app.post('/api/jam/:code/react', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const room = jamRooms.get(code);
+  if (!room) {
+    return res.status(404).json({ error: 'Jam room not found or expired.' });
+  }
+  const emoji = String(req.body?.emoji || '🔥').trim().slice(0, 8) || '🔥';
+  const user = String(req.body?.user || 'Friend').trim().slice(0, 32) || 'Friend';
+  room.reactions = [
+    ...room.reactions.slice(-14),
+    { id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, emoji, user, at: Date.now() },
+  ];
+  room.updatedAt = Date.now();
+  res.json({ room });
+});
+
+app.post('/api/jam/:code/queue', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const room = jamRooms.get(code);
+  if (!room) {
+    return res.status(404).json({ error: 'Jam room not found or expired.' });
+  }
+  const action = String(req.body?.action || 'add').toLowerCase();
+  const track = req.body?.track && typeof req.body.track === 'object' ? (req.body.track as Track) : null;
+  const trackId = String(req.body?.trackId || track?.id || '').trim();
+
+  if (action === 'remove' && trackId) {
+    room.queue = room.queue.filter((t) => t.id !== trackId);
+  } else if (action === 'play' && track) {
+    room.track = track;
+    room.position = 0;
+    room.isPlaying = true;
+    room.queue = room.queue.filter((t) => t.id !== track.id);
+  } else if (track && track.id) {
+    if (!room.queue.some((t) => t.id === track.id)) {
+      room.queue = [...room.queue.slice(-39), track];
+    }
+  }
+
+  room.updatedAt = Date.now();
+  res.json({ room });
+});
+
+app.post('/api/jam/:code/chat', (req, res) => {
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const room = jamRooms.get(code);
+  if (!room) {
+    return res.status(404).json({ error: 'Jam room not found or expired.' });
+  }
+  const text = String(req.body?.text || '').trim().slice(0, 220);
+  const user = String(req.body?.user || 'Friend').trim().slice(0, 32) || 'Friend';
+  if (!text) {
+    return res.status(400).json({ error: 'Message cannot be empty.' });
+  }
+  room.messages = [
+    ...room.messages.slice(-39),
+    { id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, user, text, at: Date.now() },
+  ];
+  room.updatedAt = Date.now();
+  res.json({ room });
+});
+
+// Hum / Live Ambient Song Recognition powered by Gemini Multimodal Audio + Global Catalogs
+app.post('/api/music/identify-audio', async (req, res) => {
+  try {
+    const audioBase64 = String(req.body?.audioBase64 || '').trim();
+    const rawMime = String(req.body?.mimeType || 'audio/webm').split(';')[0].trim();
+    const mimeType = rawMime.startsWith('audio/') ? rawMime : 'audio/webm';
+
+    if (!audioBase64 || audioBase64.length < 200) {
+      return res.status(400).json({ error: 'Please hum, sing, or hold your mic near a song for a few seconds.' });
+    }
+    if (!ai) {
+      return res.status(400).json({
+        error: 'Gemini API key is not configured for live audio recognition.',
+      });
+    }
+
+    const promptText = `Listen carefully to this short audio clip. The listener is either:
+1. Playing music near their microphone (Bengali, Hindi, English, K-Pop, Arabic, or any global song), OR
+2. Humming, whistling, or singing a fragment of a song melody/lyrics.
+
+Identify the most likely real existing song and artist. If uncertain, give the closest real iconic match for the melody/words you hear. Only set found=false if there is pure silence or unusable noise.`;
+
+    const rawJson = await generateWithModelFallback(
+      {
+        parts: [
+          {
+            inlineData: {
+              mimeType,
+              data: audioBase64,
+            },
+          },
+          { text: promptText },
+        ],
+      },
+      {
+        type: Type.OBJECT,
+        properties: {
+          found: { type: Type.BOOLEAN },
+          detectedTitle: { type: Type.STRING },
+          detectedArtist: { type: Type.STRING },
+          genre: { type: Type.STRING },
+          confidenceNote: { type: Type.STRING },
+        },
+        required: ['found', 'detectedTitle', 'detectedArtist', 'genre', 'confidenceNote'],
+      },
+      15000
+    );
+
+    const parsed = JSON.parse(rawJson);
+    const detectedTitle = String(parsed?.detectedTitle || '').trim();
+    const detectedArtist = String(parsed?.detectedArtist || '').trim();
+    const found = Boolean(parsed?.found && (detectedTitle || detectedArtist));
+
+    if (!found) {
+      return res.json({
+        found: false,
+        detectedTitle: '',
+        detectedArtist: '',
+        confidenceNote:
+          parsed?.confidenceNote ||
+          'Could not hear a clear melody or song. Try humming a little louder or closer to the mic.',
+        tracks: [],
+      });
+    }
+
+    const searchQ = `${detectedTitle} ${detectedArtist}`.trim();
+    const [saavnHits, scHits, itunesHits, ytHits] = await Promise.all([
+      searchJioSaavn(searchQ, 5),
+      searchSoundCloud(searchQ, 4),
+      searchItunes(searchQ, 5),
+      searchYouTubeTracks(searchQ, 3),
+    ]);
+
+    const combined = deduplicateTracks([...saavnHits, ...scHits, ...itunesHits, ...ytHits]);
+    const ranked = rankSearchResults(combined, searchQ).slice(0, 6);
+
+    return res.json({
+      found: true,
+      detectedTitle,
+      detectedArtist,
+      genre: String(parsed?.genre || ''),
+      confidenceNote: String(parsed?.confidenceNote || 'Matched from your audio sample.'),
+      tracks: ranked,
+    });
+  } catch (error: any) {
+    console.error('Audio Identify Error:', error);
+    res.status(500).json({ error: parseGeminiErrorMessage(error?.message || 'Audio identification failed.') });
   }
 });
 
@@ -1141,14 +2761,17 @@ For each match return:
         candidates.slice(0, 6).map(async (item, idx) => {
           const q = `${item.title} ${item.artist}`;
           const [saavnHits, scHits, itunesHits] = await Promise.all([
-            searchJioSaavn(q, 2),
-            searchSoundCloud(q, 2),
-            searchItunes(q, 2),
+            searchJioSaavn(q, 5),
+            searchSoundCloud(q, 4),
+            searchItunes(q, 5),
           ]);
-          let match = saavnHits[0] || scHits[0] || itunesHits[0];
+          const scoredPool = [...saavnHits, ...scHits, ...itunesHits]
+            .map((t) => ({ track: t, score: scoreTrackMatch(t, item.title, item.artist) }))
+            .sort((a, b) => b.score - a.score);
+          let match = scoredPool.find((c) => c.score >= 0.75)?.track;
           if (!match) {
-            const ytHits = await searchYouTubeTracks(q, 1);
-            match = ytHits[0];
+            const ytHits = await searchYouTubeTracks(q, 2);
+            match = ytHits[0] || itunesHits[0];
           }
           if (!match) return null;
           return {
@@ -1200,24 +2823,184 @@ For each match return:
   }
 });
 
+// Resolve any shared song link across global streaming catalogs so friends can play it instantly
+app.get('/api/music/share-track', async (req, res) => {
+  try {
+    const id = String(req.query.id || '').trim();
+    const title = String(req.query.title || '').trim();
+    const artist = String(req.query.artist || '').trim();
+    const cover = String(req.query.cover || '').trim();
+    const yt = String(req.query.yt || '').trim();
+
+    if (!title && !artist && !yt) {
+      return res.json({ track: null });
+    }
+
+    const q = `${title} ${artist}`.trim();
+    const [saavnHits, scHits, itunesHits, ytHits] = await Promise.all([
+      searchJioSaavn(q, 5),
+      searchSoundCloud(q, 4),
+      searchItunes(q, 4),
+      yt ? Promise.resolve([]) : searchYouTubeTracks(q, 2),
+    ]);
+
+    const pool = [...saavnHits, ...scHits, ...itunesHits, ...ytHits];
+    const scored = pool
+      .map((t) => ({ track: t, score: scoreTrackMatch(t, title || q, artist) }))
+      .sort((a, b) => b.score - a.score);
+
+    const best = scored[0]?.track;
+    if (best) {
+      return res.json({
+        track: {
+          ...best,
+          id: id || best.id,
+          coverUrl: best.coverUrl || cover,
+          youtubeId: best.youtubeId || yt || undefined,
+        },
+      });
+    }
+
+    return res.json({
+      track: {
+        id: id || `shared-${Date.now()}`,
+        title: title || 'Shared Track',
+        artist: artist || 'ZUNELORA Artist',
+        album: 'Shared via ZUNELORA',
+        genre: 'Global',
+        year: new Date().getFullYear(),
+        duration: '3:30',
+        durationSeconds: 210,
+        coverUrl: cover || '/src/assets/images/cover_midnight_vinyl_1796479487604.jpg',
+        audioUrl: '',
+        youtubeId: yt || undefined,
+        lyrics: '',
+        likesCount: 0,
+        hypeCount: 1,
+        isLiked: false,
+      } satisfies Track,
+    });
+  } catch {
+    res.json({ track: null });
+  }
+});
+
+function escapeHtmlAttr(val: string): string {
+  return val
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function injectDynamicShareMeta(html: string, req: express.Request): string {
+  const trackParam = String(req.query.track || '').trim();
+  const titleParam = String(req.query.t || '').trim();
+  const artistParam = String(req.query.a || '').trim();
+  const coverParam = String(req.query.c || '').trim();
+  const fromParam = String(req.query.from || '').trim();
+  const jamParam = String(req.query.jam || '').trim();
+
+  if (!trackParam && !jamParam) return html;
+
+  let ogTitle = 'ZUNELORA — Beyond the Sound.';
+  let ogDesc = 'More than a place to listen. A place to feel. Stream full songs, music videos, and synced lyrics on ZUNELORA.';
+  let ogImage = '';
+
+  if (trackParam && titleParam) {
+    ogTitle = artistParam
+      ? `♪ ${titleParam} — ${artistParam} | ZUNELORA`
+      : `♪ ${titleParam} | ZUNELORA`;
+    ogDesc = fromParam
+      ? `Sent by ${fromParam} via ZUNELORA — Beyond the Sound. Tap to listen to "${titleParam}" now.`
+      : `Tap to listen to "${titleParam}"${artistParam ? ` by ${artistParam}` : ''} on ZUNELORA.`;
+    if (/^https?:\/\//i.test(coverParam)) {
+      ogImage = coverParam;
+    }
+  } else if (jamParam) {
+    const room = jamRooms.get(jamParam.toUpperCase());
+    ogTitle = room?.track
+      ? `Join Jam Party (${jamParam.toUpperCase()}) · ${room.track.title} | ZUNELORA`
+      : `Join Live Jam Party (${jamParam.toUpperCase()}) | ZUNELORA`;
+    ogDesc = room
+      ? `${room.hostName} invited you to listen together live on ZUNELORA.`
+      : 'Listen together in real time on ZUNELORA Jam Party.';
+    if (room?.track?.coverUrl && /^https?:\/\//i.test(room.track.coverUrl)) {
+      ogImage = room.track.coverUrl;
+    }
+  }
+
+  let out = html
+    .replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtmlAttr(ogTitle)}</title>`)
+    .replace(
+      /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
+      `<meta name="description" content="${escapeHtmlAttr(ogDesc)}" />`
+    )
+    .replace(
+      /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:title" content="${escapeHtmlAttr(ogTitle)}" />`
+    )
+    .replace(
+      /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:description" content="${escapeHtmlAttr(ogDesc)}" />`
+    );
+
+  if (ogImage) {
+    const imageMeta =
+      `<meta property="og:image" content="${escapeHtmlAttr(ogImage)}" />\n` +
+      `    <meta name="twitter:image" content="${escapeHtmlAttr(ogImage)}" />`;
+    out = out.replace('</head>', `    ${imageMeta}\n  </head>`);
+  }
+  return out;
+}
+
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   const distPath = path.resolve('dist');
+  const httpServer = http.createServer(app);
 
   if (isProd && fs.existsSync(path.join(distPath, 'index.html'))) {
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, { index: false }));
     app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      const rawHtml = fs.readFileSync(path.join(distPath, 'index.html'), 'utf8');
+      res.status(200).set({ 'Content-Type': 'text/html' }).send(injectDynamicShareMeta(rawHtml, req));
     });
   } else {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: { server: httpServer },
+        allowedHosts: true,
+        ws: { server: httpServer },
+        hmr: !hmrDisabled,
+      },
       appType: 'spa',
     });
+
+    app.use(async (req, res, next) => {
+      const hasShareQuery = Boolean(req.query?.track || req.query?.jam);
+      if (
+        req.method === 'GET' &&
+        hasShareQuery &&
+        !req.path.startsWith('/api/') &&
+        !req.path.includes('.')
+      ) {
+        try {
+          const template = fs.readFileSync(path.resolve('index.html'), 'utf8');
+          const transformed = await vite.transformIndexHtml(req.originalUrl, template);
+          const withOg = injectDynamicShareMeta(transformed, req);
+          return res.status(200).set({ 'Content-Type': 'text/html' }).end(withOg);
+        } catch {
+          return next();
+        }
+      }
+      return next();
+    });
+
     app.use(vite.middlewares);
   }
 
-  app.listen(Number(PORT), '0.0.0.0', () => {
+  httpServer.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
 }

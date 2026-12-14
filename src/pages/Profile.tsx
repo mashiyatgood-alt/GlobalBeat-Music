@@ -1,20 +1,41 @@
 import React, { useState, useRef } from 'react';
 import { useMusic } from '../context/MusicContext';
-import { Check, Upload, ShieldCheck, Sliders } from 'lucide-react';
+import { Check, Upload, ShieldCheck, Sliders, Download, FolderUp, Wifi, Cloud, RefreshCw, Loader2 } from 'lucide-react';
 import { PRESET_AVATARS } from '../data/mockMusic';
 import { CoverArt } from '../components/CoverArt';
 import { TasteEditorModal } from '../components/TasteEditorModal';
+import { WeeklyReportCard } from '../components/WeeklyReportCard';
 import { validateProfileUpdate } from '../utils/musicLogic';
 
 export const Profile: React.FC = () => {
-  const { user, updateProfile, tracks, playlists } = useMusic();
+  const {
+    user,
+    updateProfile,
+    tracks,
+    playlists,
+    isDataSaver,
+    toggleDataSaver,
+    exportAccountBackup,
+    importAccountBackup,
+    uiLang,
+    firebaseUid,
+    isSyncingCloud,
+    cloudLastSyncedAt,
+    cloudSyncError,
+    signInWithGoogle,
+    syncToCloud,
+  } = useMusic();
+  const isBn = uiLang === 'bn';
   const [displayName, setDisplayName] = useState(user?.displayName || '');
   const [username, setUsername] = useState(user?.username || '');
   const [bio, setBio] = useState(user?.bio || '');
   const [avatarUrl, setAvatarUrl] = useState(user?.avatarUrl || '');
   const [successMsg, setSuccessMsg] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [googleConnecting, setGoogleConnecting] = useState(false);
+  const [backupBanner, setBackupBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [isTasteModalOpen, setIsTasteModalOpen] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   if (!user) return null;
@@ -57,15 +78,18 @@ export const Profile: React.FC = () => {
   };
 
   return (
-    <div className="max-w-2xl mx-auto space-y-8 pb-36">
+    <div className="max-w-4xl mx-auto space-y-8 pb-36">
       <TasteEditorModal isOpen={isTasteModalOpen} onClose={() => setIsTasteModalOpen(false)} />
 
       <div>
-        <h1 className="font-display text-2xl md:text-3xl font-bold text-[#F5F4F0]">Profile Settings</h1>
+        <h1 className="font-display text-2xl md:text-3xl font-bold text-[#F5F4F0]">Profile &amp; Listening Report</h1>
         <p className="text-xs md:text-sm text-[#9E9EA9] mt-1">
-          Update your display name, username, avatar photo, bio, and music preferences
+          Review your Weekly Report, tune music preferences, and update your profile details
         </p>
       </div>
+
+      {/* Full Weekly / 30-Day / Year Listening Report */}
+      <WeeklyReportCard />
 
       {/* Music Taste Summary Card */}
       <section className="bg-[#121217] border border-white/[0.08] rounded-2xl p-5 sm:p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -86,6 +110,204 @@ export const Profile: React.FC = () => {
           <Sliders className="w-3.5 h-3.5 text-[#FF3358]" />
           <span>Edit Categories &amp; Creators</span>
         </button>
+      </section>
+
+      {/* Cross-Device Firebase Cloud Sync Card */}
+      <section className="bg-[#121217] border border-white/[0.08] rounded-2xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center gap-2">
+            <Cloud className={`w-4 h-4 ${firebaseUid ? 'text-[#34D399]' : 'text-[#FF3358]'}`} />
+            <h2 className="font-display text-base font-bold text-white">
+              {isBn ? 'ক্লাউড অ্যাকাউন্ট সিঙ্ক (Cross-Device Sync)' : 'Cloud Account Sync'}
+            </h2>
+            {firebaseUid && (
+              <span className="px-2 py-0.5 rounded-md bg-[#10B981]/15 border border-[#10B981]/35 text-[10px] font-bold text-[#34D399]">
+                {isBn ? 'সংযুক্ত' : 'Connected'}
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-[#9E9EA9]">
+            {firebaseUid
+              ? cloudLastSyncedAt
+                ? isBn
+                  ? `সর্বশেষ ক্লাউড সিঙ্ক: ${new Date(cloudLastSyncedAt).toLocaleTimeString()}`
+                  : `Synced to Cloud · Last updated ${new Date(cloudLastSyncedAt).toLocaleTimeString()}`
+                : isBn
+                ? 'আপনার লাইব্রেরি, প্লেলিস্ট ও প্রোফাইল ক্লাউডে সংযুক্ত আছে।'
+                : 'Your library, playlists, and profile are connected to Cloud Sync.'
+              : isBn
+              ? 'Google দিয়ে লগইন করলে আপনার প্লেলিস্ট, প্রিয় গান ও হিস্ট্রি অন্য ডিভাইসেও অটো-সিঙ্ক থাকবে।'
+              : 'Connect Google Cloud Sync to keep your playlists, liked songs, and taste synced across devices.'}
+          </p>
+          {cloudSyncError && (
+            <p className="text-xs text-[#FF8599] pt-1">{cloudSyncError}</p>
+          )}
+        </div>
+
+        <div className="shrink-0">
+          {firebaseUid ? (
+            <button
+              type="button"
+              onClick={() => void syncToCloud()}
+              disabled={isSyncingCloud}
+              className="px-4 py-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-semibold text-white flex items-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-60"
+            >
+              {isSyncingCloud ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF3358]" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5 text-[#34D399]" />
+              )}
+              <span>{isSyncingCloud ? (isBn ? 'সিঙ্ক হচ্ছে...' : 'Syncing...') : isBn ? 'এখনই সিঙ্ক করুন' : 'Sync Now'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={googleConnecting}
+              onClick={async () => {
+                setErrorMsg(null);
+                setGoogleConnecting(true);
+                const res = await signInWithGoogle();
+                setGoogleConnecting(false);
+                if (!res.ok && res.error) setErrorMsg(res.error);
+              }}
+              className="px-4 py-2.5 rounded-xl bg-[#FF3358] hover:bg-[#E6294B] text-white text-xs font-semibold flex items-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-60"
+            >
+              {googleConnecting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Cloud className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {googleConnecting
+                  ? isBn
+                    ? 'সংযুক্ত হচ্ছে...'
+                    : 'Connecting...'
+                  : isBn
+                  ? 'Google Cloud সিঙ্ক চালু করুন'
+                  : 'Connect Google Cloud Sync'}
+              </span>
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Data Saver & Library Backup / Restore */}
+      <section className="bg-[#121217] border border-white/[0.08] rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-white/[0.07]">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Wifi className="w-4 h-4 text-[#FF3358]" />
+              <h2 className="font-display text-base font-bold text-white">
+                {isBn ? 'ডেটা সেভার মোড (Data Saver)' : 'Playback Data Saver Mode'}
+              </h2>
+            </div>
+            <p className="text-xs text-[#9E9EA9]">
+              {isBn
+                ? 'অন থাকলে ব্যাকগ্রাউন্ডে পরের গান প্রি-লোড বন্ধ থাকে—মোবাইল ডেটা সাশ্রয় হয়।'
+                : 'Skips automatic next-track preloading to save mobile bandwidth on slower networks.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={toggleDataSaver}
+            aria-pressed={isDataSaver}
+            className={`px-4 py-2 rounded-xl border text-xs font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              isDataSaver
+                ? 'bg-[#10B981]/20 border-[#10B981]/50 text-[#34D399]'
+                : 'bg-white/[0.06] border-white/[0.1] text-[#D4D4DC] hover:text-white'
+            }`}
+          >
+            {isDataSaver
+              ? isBn
+                ? 'Data Saver চালু আছে'
+                : 'Data Saver On'
+              : isBn
+              ? 'Data Saver বন্ধ আছে'
+              : 'Data Saver Off'}
+          </button>
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-white">
+              {isBn ? 'অ্যাকাউন্ট ও লাইব্রেরি ব্যাকআপ (.json)' : 'Library & Account Backup (.json)'}
+            </h3>
+            <p className="text-xs text-[#9E9EA9]">
+              {isBn
+                ? 'আপনার লাইক করা গান, সব প্লেলিস্ট, প্রোফাইল ও শোনার ইতিহাস ফাইল হিসেবে সেভ বা রিস্টোর করুন।'
+                : 'Export or restore your liked songs, playlists, taste choices, and listening history anytime.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const json = exportAccountBackup();
+                const blob = new Blob([json], { type: 'application/json' });
+                const url = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `ZUNELORA_Backup_${user.username}.json`;
+                document.body.appendChild(a);
+                a.click();
+                window.URL.revokeObjectURL(url);
+                document.body.removeChild(a);
+                setBackupBanner({
+                  ok: true,
+                  text: isBn ? 'ব্যাকআপ ফাইল ডাউনলোড হয়েছে!' : 'Backup JSON file downloaded!',
+                });
+              }}
+              className="px-3.5 py-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.1] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-[#FF3358]" />
+              <span>{isBn ? 'ব্যাকআপ ডাউনলোড' : 'Download Backup'}</span>
+            </button>
+
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              aria-label="Import backup JSON file"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = () => {
+                  const text = typeof reader.result === 'string' ? reader.result : '';
+                  const res = importAccountBackup(text);
+                  if (res.ok) {
+                    setBackupBanner({ ok: true, text: res.summary || 'Library restored!' });
+                  } else {
+                    setBackupBanner({ ok: false, text: res.error || 'Could not restore backup.' });
+                  }
+                };
+                reader.readAsText(file);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => backupInputRef.current?.click()}
+              className="px-3.5 py-2 rounded-xl bg-[#FF3358]/15 hover:bg-[#FF3358]/25 border border-[#FF3358]/35 text-xs font-semibold text-[#FF8599] flex items-center gap-1.5 cursor-pointer"
+            >
+              <FolderUp className="w-3.5 h-3.5" />
+              <span>{isBn ? 'ফাইল রিস্টোর' : 'Restore Backup'}</span>
+            </button>
+          </div>
+        </div>
+
+        {backupBanner && (
+          <div
+            className={`p-3 rounded-xl text-xs font-semibold border ${
+              backupBanner.ok
+                ? 'bg-[#10B981]/10 border-[#10B981]/30 text-[#34D399]'
+                : 'bg-[#FF3358]/10 border-[#FF3358]/30 text-[#FF8599]'
+            }`}
+          >
+            {backupBanner.text}
+          </div>
+        )}
       </section>
 
       {successMsg && (

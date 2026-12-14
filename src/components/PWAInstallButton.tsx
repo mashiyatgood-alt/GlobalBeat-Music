@@ -15,7 +15,7 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
       <button
         type="button"
         onClick={install}
-        aria-label="Install GlobalBeat App"
+        aria-label="Install ZUNELORA App"
         className={
           compact
             ? 'flex items-center gap-1.5 rounded-lg bg-[#FF3358] hover:bg-[#E6294B] px-2.5 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap cursor-pointer'
@@ -50,7 +50,7 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
             className="fixed inset-0 z-50 flex items-center justify-center bg-[#070709]/85 backdrop-blur-md p-4"
             role="dialog"
             aria-modal="true"
-            aria-label="Install GlobalBeat on iOS"
+            aria-label="Install ZUNELORA on iOS"
           >
             <div className="w-full max-w-sm rounded-2xl bg-[#121217] border border-white/[0.1] p-6 shadow-2xl text-[#F5F4F0]">
               <div className="flex items-center justify-between mb-3">
@@ -67,7 +67,7 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({ compact = fa
               <p className="text-xs text-[#C5C5CE] leading-relaxed">
                 1. Tap the <strong>Share</strong> button in Safari&apos;s toolbar.
                 <br />
-                2. Scroll down and tap <strong>Add to Home Screen</strong> to use GlobalBeat as an offline app.
+                2. Scroll down and tap <strong>Add to Home Screen</strong> to use ZUNELORA as an offline app.
               </p>
               <button
                 type="button"

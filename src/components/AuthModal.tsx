@@ -16,22 +16,28 @@ import {
   HardDrive,
   Loader2,
   X,
+  Cloud,
 } from 'lucide-react';
 import { CREATORS_DIRECTORY, MUSIC_CATEGORIES } from '../data/tasteCatalog';
 import { CreatorOption } from '../types';
 import {
   filterCreatorsDirectory,
+  getCircadianState,
   validatePasswordStrength,
   validateSignUpStep1,
 } from '../utils/musicLogic';
 import { HERO_BANNER_IMAGE } from '../data/mockMusic';
 import { CoverArt } from './CoverArt';
+import { ArtistPortrait } from './ArtistPortrait';
+import { LanguagePicker } from './LanguagePicker';
 
 export const AuthModal: React.FC = () => {
-  const { user, signIn, signUp } = useMusic();
+  const { user, signIn, signUp, continueAsGuest, signInWithGoogle, uiLang, savedDeviceProfiles } = useMusic();
 
+  const isBn = uiLang === 'bn';
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [step, setStep] = useState<1 | 2 | 3>(1);
+  const circadian = useMemo(() => getCircadianState(), []);
 
   // Sign In fields
   const [loginEmail, setLoginEmail] = useState('');
@@ -54,6 +60,17 @@ export const AuthModal: React.FC = () => {
   const [isSearchingCreators, setIsSearchingCreators] = useState(false);
 
   const [formError, setFormError] = useState<string | null>(null);
+  const [googleLoading, setGoogleLoading] = useState(false);
+
+  const handleGoogleSignIn = async () => {
+    setFormError(null);
+    setGoogleLoading(true);
+    const res = await signInWithGoogle();
+    setGoogleLoading(false);
+    if (!res.ok) {
+      setFormError(res.error || 'Could not sign in with Google.');
+    }
+  };
 
   // Auto-suggest clean @username from displayName until user edits it manually
   useEffect(() => {
@@ -153,27 +170,53 @@ export const AuthModal: React.FC = () => {
   const handleStep2Next = () => {
     setFormError(null);
     if (selectedCategories.length === 0) {
-      setFormError('Select at least 1 music category so we can personalize your stage.');
-      return;
+      setSelectedCategories(['Bangla Rock & Band', 'Global Pop & R&B']);
     }
     setStep(3);
+  };
+
+  const handleQuickFinishSignUp = () => {
+    setFormError(null);
+    const genresToUse =
+      selectedCategories.length > 0
+        ? selectedCategories
+        : ['Bangla Rock & Band', 'Global Pop & R&B'];
+    const creatorsToUse =
+      selectedCreators.length > 0
+        ? selectedCreators
+        : ['Artcell', 'Arijit Singh', 'The Weeknd'];
+    const res = signUp({
+      email: email.trim(),
+      password,
+      username: username.trim().replace(/^@/, ''),
+      displayName: displayName.trim(),
+      favoriteGenres: genresToUse,
+      favoriteCreators: creatorsToUse,
+    });
+    if (!res.ok) {
+      setFormError(res.error || 'Could not complete registration.');
+    }
   };
 
   const handleCompleteSignUp = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
-    if (selectedCreators.length === 0) {
-      setFormError('Select at least 1 creator or artist you enjoy listening to.');
-      return;
-    }
+    const genresToUse =
+      selectedCategories.length > 0
+        ? selectedCategories
+        : ['Bangla Rock & Band', 'Global Pop & R&B'];
+    const creatorsToUse =
+      selectedCreators.length > 0
+        ? selectedCreators
+        : ['Artcell', 'Arijit Singh', 'The Weeknd'];
 
     const res = signUp({
       email: email.trim(),
       password,
       username: username.trim().replace(/^@/, ''),
       displayName: displayName.trim(),
-      favoriteGenres: selectedCategories,
-      favoriteCreators: selectedCreators,
+      favoriteGenres: genresToUse,
+      favoriteCreators: creatorsToUse,
     });
     if (!res.ok) {
       setFormError(res.error || 'Could not complete registration.');
@@ -193,62 +236,106 @@ export const AuthModal: React.FC = () => {
     >
       <div className="w-full max-w-5xl bg-[#111116] border border-white/[0.1] rounded-2xl sm:rounded-3xl shadow-2xl overflow-hidden text-[#F5F4F0] grid grid-cols-1 lg:grid-cols-12 items-stretch my-auto">
         {/* Left Editorial Brand & Taste Calibration Showcase */}
-        <div className="lg:col-span-5 relative bg-[#0B0B10] border-b lg:border-b-0 lg:border-r border-white/[0.08] p-4 sm:p-7 lg:p-8 flex flex-col justify-between gap-4 sm:gap-6">
+        <div
+          className="lg:col-span-5 relative bg-[#0B0B10] border-b lg:border-b-0 lg:border-r border-white/[0.08] p-4 sm:p-7 lg:p-8 flex flex-col justify-between gap-4 sm:gap-6"
+          style={{ backgroundImage: circadian.glowGradient }}
+        >
           <div className="relative z-10 space-y-3 sm:space-y-5">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-[#FF3358] flex items-center justify-center text-white shrink-0">
-                <Disc3 className="w-5 h-5" />
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-[#FF3358] flex items-center justify-center text-white shrink-0 shadow-[0_0_24px_rgba(255,51,88,0.4)]">
+                  <Disc3 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 id="auth-modal-title" className="font-display text-lg sm:text-xl font-bold tracking-tight text-white">
+                    ZUNELORA
+                  </h2>
+                  <p className="text-[11px] sm:text-xs text-[#9E9EA9]">
+                    Beyond the Sound.
+                  </p>
+                </div>
               </div>
-              <div>
-                <h2 id="auth-modal-title" className="font-display text-lg sm:text-xl font-bold tracking-tight text-white">
-                  GlobalBeat
-                </h2>
-                <p className="text-[11px] sm:text-xs text-[#9E9EA9]">Full-Length Global Audio &amp; Video</p>
+
+              <div className="shrink-0">
+                <LanguagePicker compact />
               </div>
             </div>
 
             {mode === 'signin' ? (
-              <div className="space-y-2 sm:space-y-3 pt-1 sm:pt-2">
-                <h1 className="font-display text-xl sm:text-3xl font-bold text-white leading-tight">
-                  Your private stage, tuned to every note.
+              <div className="space-y-2.5 sm:space-y-3 pt-1 sm:pt-2">
+                <p className="text-[10px] sm:text-[11px] font-semibold tracking-[0.16em] text-[#FF6B84] uppercase">
+                  MUSIC • DISCOVERY • EXPERIENCE
+                </p>
+                <h1 className="font-display text-xl sm:text-3xl font-bold text-white leading-tight [text-wrap:balance]">
+                  More than a place to listen. A place to feel.
                 </h1>
+                <p className="text-[10px] sm:text-[11px] font-semibold tracking-[0.14em] text-[#9E9EA9] uppercase">
+                  PREMIUM GLOBAL MUSIC EXPERIENCE
+                </p>
                 <p className="hidden sm:block text-xs sm:text-sm text-[#A8A8B3] leading-relaxed">
-                  Stream full recordings worldwide, switch seamlessly to music video, save tracks offline inside the app, or find forgotten songs by memory.
+                  {isBn
+                    ? 'আগে কখনো অ্যাপ ব্যবহার না করলেও চিন্তা নেই—লগইন করুন, নতুন অ্যাকাউন্ট খুলুন অথবা নিচের "এক ক্লিকেই গান শুনুন" বাটনে চেপে এখনই শুরু করুন।'
+                    : `${circadian.moodSubtitle} Stream full songs worldwide, blend soothing rain or vinyl warmth, or recover forgotten tracks by memory.`}
                 </p>
               </div>
             ) : (
               <div className="space-y-2 sm:space-y-3 pt-1 sm:pt-2">
                 <div className="text-xs font-semibold text-[#FF3358] tabular-nums">
-                  Step {step} of 3 · Taste Calibration
+                  {isBn ? `ধাপ ${step} / ৩ · সহজ অ্যাকাউন্ট তৈরি` : `Step ${step} of 3 · Sound Fingerprint`}
                 </div>
                 <h1 className="font-display text-xl sm:text-3xl font-bold text-white leading-tight">
-                  {step === 1 && 'Claim your listener identity.'}
-                  {step === 2 && 'Shape the sound of your Home.'}
-                  {step === 3 && 'Pick the creators who inspire you.'}
+                  {isBn
+                    ? step === 1
+                      ? 'আপনার নাম ও পাসওয়ার্ড দিয়ে শুরু করুন।'
+                      : step === 2
+                      ? 'কোন ধরনের গান শুনতে ভালো লাগে?'
+                      : 'পছন্দের দু-একজন শিল্পী বেছে নিন।'
+                    : step === 1
+                    ? 'Claim your private listening room.'
+                    : step === 2
+                    ? 'Tune the atmosphere of your Home.'
+                    : 'Bring your favorite voices with you.'}
                 </h1>
                 <p className="hidden sm:block text-xs sm:text-sm text-[#A8A8B3] leading-relaxed">
-                  {step === 1 &&
-                    'Create your personal account once—your playlists, likes, offline vault, and taste profile stay synced.'}
-                  {step === 2 &&
-                    'Every category you pick immediately reshapes your opening recommendations on your Home screen.'}
-                  {step === 3 &&
-                    'Click creators below or search any artist worldwide. Your first screen will open with songs made for your taste.'}
+                  {isBn
+                    ? step === 1
+                      ? 'মাত্র ২০ সেকেন্ড লাগবে—আপনার প্রিয় গান ও প্লেলিস্ট সবসময় সেভ থাকবে।'
+                      : step === 2
+                      ? 'ইচ্ছে হলে পছন্দের ধরন ট্যাপ করুন, অথবা সরাসরি "পরের ধাপ" বাটনে চাপ দিন।'
+                      : 'চাইলে পছন্দের শিল্পী বেছে নিন অথবা এক ক্লিকেই হোমে চলে যান।'
+                    : step === 1
+                    ? 'Takes less than 20 seconds—your streak, listening report, offline songs, and playlists stay saved for you.'
+                    : step === 2
+                    ? 'Pick what moves you right now. Your opening stage adapts live to every mood you choose.'
+                    : 'Choose artists you love below—every song unlocks full audio, music video, and zero-gap radio.'}
                 </p>
               </div>
             )}
 
             {/* Dynamic Live Calibration Preview during Sign Up */}
             {mode === 'signup' && (
-              <div className="rounded-xl bg-[#15151C] border border-white/[0.08] p-4 space-y-3">
+              <div className="rounded-xl bg-[#15151C]/90 border border-white/[0.08] p-4 space-y-3">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-white truncate">
-                    {displayName.trim() || 'Your Profile'}
+                    {displayName.trim() || 'Your Sound Identity'}
                   </span>
                   <span className="text-[#9E9EA9] font-mono text-[11px] truncate">
                     @{cleanPreviewHandle}
                   </span>
                 </div>
                 <div className="space-y-1.5 text-xs text-[#A8A8B3]">
+                  <div className="flex items-center justify-between">
+                    <span>Sound Archetype</span>
+                    <span className="text-[11px] font-semibold text-[#FF6B84]">
+                      {selectedCategories.length === 0
+                        ? 'Warm Explorer'
+                        : selectedCategories.some((c) => c.includes('Bangla'))
+                        ? 'Bangla Soul & Melody Keeper'
+                        : selectedCategories.some((c) => c.includes('Lo-Fi'))
+                        ? 'Midnight Flow Seeker'
+                        : 'Global Sound Curator'}
+                    </span>
+                  </div>
                   <div className="flex items-center justify-between">
                     <span>Selected categories</span>
                     <span className="font-mono tabular-nums text-white font-semibold">
@@ -283,7 +370,7 @@ export const AuthModal: React.FC = () => {
             <div className="relative h-36 rounded-2xl overflow-hidden border border-white/[0.08]">
               <CoverArt
                 src={HERO_BANNER_IMAGE}
-                alt="GlobalBeat live studio stage"
+                alt="ZUNELORA live studio stage"
                 className="w-full h-full object-cover"
               />
               <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B10] via-[#0B0B10]/30 to-transparent" />
@@ -317,24 +404,24 @@ export const AuthModal: React.FC = () => {
               <button
                 type="button"
                 onClick={() => handleModeSwitch('signin')}
-                className={`flex-1 py-2 px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                className={`flex-1 py-2.5 px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                   mode === 'signin'
                     ? 'bg-white text-black shadow-sm'
                     : 'text-[#9E9EA9] hover:text-white'
                 }`}
               >
-                Sign In
+                {isBn ? 'লগইন করুন (আগে অ্যাকাউন্ট থাকলে)' : 'Sign In'}
               </button>
               <button
                 type="button"
                 onClick={() => handleModeSwitch('signup')}
-                className={`flex-1 py-2 px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                className={`flex-1 py-2.5 px-3 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                   mode === 'signup'
                     ? 'bg-[#FF3358] text-white shadow-sm'
                     : 'text-[#9E9EA9] hover:text-white'
                 }`}
               >
-                Create Account
+                {isBn ? 'নতুন অ্যাকাউন্ট তৈরি করুন' : 'Create Account'}
               </button>
             </div>
 
@@ -382,9 +469,40 @@ export const AuthModal: React.FC = () => {
             {/* SIGN IN FORM */}
             {mode === 'signin' && (
               <form onSubmit={handleSignInSubmit} className="space-y-4">
+                {/* 1-Tap Device Saved Account Prefill for returning beginners */}
+                {savedDeviceProfiles.length > 0 && (
+                  <div className="p-3 rounded-xl bg-[#16161E] border border-white/[0.08] space-y-2">
+                    <div className="text-[11px] font-medium text-[#A8A8B3]">
+                      {isBn
+                        ? 'এই ফোনে সেভ থাকা অ্যাকাউন্ট — ট্যাপ করে ইমেইল বসান:'
+                        : 'Saved on this device — tap to fill your email:'}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {savedDeviceProfiles.slice(0, 3).map((prof) => (
+                        <button
+                          key={prof.email}
+                          type="button"
+                          onClick={() => {
+                            setLoginEmail(prof.email);
+                            setFormError(null);
+                          }}
+                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#0A0A0D] hover:bg-white/[0.08] border border-white/[0.1] text-xs text-white cursor-pointer"
+                        >
+                          <CoverArt
+                            src={prof.avatarUrl}
+                            alt={prof.displayName}
+                            className="w-5 h-5 rounded object-cover"
+                          />
+                          <span className="font-medium truncate max-w-[140px]">{prof.displayName}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <label htmlFor="signin-email" className="block text-xs font-medium text-[#C5C5CE] mb-1.5">
-                    Email address
+                    {isBn ? 'আপনার ইমেইল (Email)' : 'Email address'}
                   </label>
                   <div className="relative">
                     <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#73737E]" />
@@ -402,7 +520,7 @@ export const AuthModal: React.FC = () => {
 
                 <div>
                   <label htmlFor="signin-password" className="block text-xs font-medium text-[#C5C5CE] mb-1.5">
-                    Password
+                    {isBn ? 'গোপন পাসওয়ার্ড (Password)' : 'Password'}
                   </label>
                   <div className="relative">
                     <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#73737E]" />
@@ -412,16 +530,17 @@ export const AuthModal: React.FC = () => {
                       required
                       value={loginPassword}
                       onChange={(e) => setLoginPassword(e.target.value)}
-                      placeholder="Enter your password"
-                      className="w-full bg-[#0A0A0D] border border-white/[0.1] rounded-xl pl-10 pr-11 py-3 text-sm text-white placeholder-[#5C5C66] focus:outline-none focus:border-[#FF3358]"
+                      placeholder={isBn ? 'আপনার পাসওয়ার্ড লিখুন' : 'Enter your password'}
+                      className="w-full bg-[#0A0A0D] border border-white/[0.1] rounded-xl pl-10 pr-16 py-3 text-sm text-white placeholder-[#5C5C66] focus:outline-none focus:border-[#FF3358]"
                     />
                     <button
                       type="button"
                       onClick={() => setShowLoginPassword((s) => !s)}
                       aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#73737E] hover:text-white cursor-pointer"
+                      className="absolute right-3 top-1/2 -translate-y-1/2 px-2 py-1 text-[11px] font-medium text-[#9E9EA9] hover:text-white flex items-center gap-1 cursor-pointer"
                     >
-                      {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      {showLoginPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      <span>{isBn ? (showLoginPassword ? 'লুকান' : 'দেখুন') : showLoginPassword ? 'Hide' : 'Show'}</span>
                     </button>
                   </div>
                 </div>
@@ -430,18 +549,58 @@ export const AuthModal: React.FC = () => {
                   type="submit"
                   className="w-full bg-[#FF3358] hover:bg-[#E6294B] text-white font-semibold py-3.5 rounded-xl transition-colors flex items-center justify-center gap-2 text-sm cursor-pointer mt-2"
                 >
-                  <span>Sign In &amp; Open My Stage</span>
+                  <span>{isBn ? 'লগইন করে গান শুরু করুন' : 'Sign In & Open My Stage'}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
 
-                <div className="pt-4 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 text-xs text-[#9E9EA9]">
-                  <span>First time here? Build a personalized sound feed in 30 seconds.</span>
+                <div className="relative py-2 flex items-center justify-center">
+                  <div className="absolute inset-x-0 h-px bg-white/[0.08]" />
+                  <span className="relative bg-[#111116] px-3 text-[11px] text-[#73737E]">
+                    {isBn ? 'অথবা অ্যাকাউন্ট ছাড়াই সরাসরি শুনুন' : 'or listen right away'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    disabled={googleLoading}
+                    className="w-full bg-white text-[#111116] hover:bg-[#EAEAEF] font-semibold py-3 px-3 rounded-xl transition-colors flex items-center justify-center gap-2 text-xs sm:text-sm cursor-pointer disabled:opacity-60"
+                  >
+                    {googleLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[#FF3358]" />
+                    ) : (
+                      <Cloud className="w-4 h-4 text-[#FF3358]" />
+                    )}
+                    <span>
+                      {isBn ? 'Google Cloud দিয়ে চালু করুন' : 'Google Cloud Sync'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => continueAsGuest()}
+                    className="w-full bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-[#F5F4F0] font-semibold py-3 px-3 rounded-xl transition-colors flex items-center justify-center gap-2 text-xs sm:text-sm cursor-pointer"
+                  >
+                    <Headphones className="w-4 h-4 text-[#FF3358]" />
+                    <span>
+                      {isBn ? '১ ক্লিকে গেস্ট মোডে শুনুন' : 'Listen as Guest Now'}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="pt-3 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 text-xs text-[#9E9EA9]">
+                  <span>
+                    {isBn
+                      ? 'প্রথমবার এসেছেন? নিজের প্লেলিস্ট সেভ করতে চাইলে:'
+                      : 'Want to save your streak & weekly report?'}
+                  </span>
                   <button
                     type="button"
                     onClick={() => handleModeSwitch('signup')}
                     className="text-[#FF3358] font-semibold hover:underline cursor-pointer whitespace-nowrap"
                   >
-                    Create an account →
+                    {isBn ? 'সহজে নতুন অ্যাকাউন্ট খুলুন →' : 'Create personalized account →'}
                   </button>
                 </div>
               </form>
@@ -453,7 +612,7 @@ export const AuthModal: React.FC = () => {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label htmlFor="signup-display-name" className="block text-xs font-medium text-[#C5C5CE] mb-1.5">
-                      Your Name
+                      {isBn ? 'আপনার নাম (Full Name)' : 'Your Name'}
                     </label>
                     <div className="relative">
                       <UserIcon className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#73737E]" />
@@ -463,7 +622,7 @@ export const AuthModal: React.FC = () => {
                         required
                         value={displayName}
                         onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder="e.g. Nadia Islam"
+                        placeholder={isBn ? 'যেমন: নাদিয়া ইসলাম' : 'e.g. Nadia Islam'}
                         className="w-full bg-[#0A0A0D] border border-white/[0.1] rounded-xl pl-10 pr-4 py-2.5 text-sm text-white placeholder-[#5C5C66] focus:outline-none focus:border-[#FF3358]"
                       />
                     </div>
@@ -471,7 +630,7 @@ export const AuthModal: React.FC = () => {
 
                   <div>
                     <label htmlFor="signup-username" className="block text-xs font-medium text-[#C5C5CE] mb-1.5">
-                      Username
+                      {isBn ? 'ইউজারনেম (নিজে থেকেই তৈরি হবে)' : 'Username (auto-filled)'}
                     </label>
                     <div className="relative">
                       <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs text-[#73737E] font-mono">
@@ -495,7 +654,7 @@ export const AuthModal: React.FC = () => {
 
                 <div>
                   <label htmlFor="signup-email" className="block text-xs font-medium text-[#C5C5CE] mb-1.5">
-                    Email address
+                    {isBn ? 'আপনার ইমেইল (Email)' : 'Email address'}
                   </label>
                   <div className="relative">
                     <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#73737E]" />
@@ -514,7 +673,7 @@ export const AuthModal: React.FC = () => {
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <label htmlFor="signup-password" className="block text-xs font-medium text-[#C5C5CE]">
-                      Password
+                      {isBn ? 'কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন' : 'Password (min 6 characters)'}
                     </label>
                     {password && (
                       <span
@@ -539,16 +698,17 @@ export const AuthModal: React.FC = () => {
                       minLength={6}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder="At least 6 characters"
-                      className="w-full bg-[#0A0A0D] border border-white/[0.1] rounded-xl pl-10 pr-11 py-2.5 text-sm text-white placeholder-[#5C5C66] focus:outline-none focus:border-[#FF3358]"
+                      placeholder={isBn ? 'যেমন: 123456 বা যেকোনো ৬ অক্ষর' : 'At least 6 characters'}
+                      className="w-full bg-[#0A0A0D] border border-white/[0.1] rounded-xl pl-10 pr-16 py-2.5 text-sm text-white placeholder-[#5C5C66] focus:outline-none focus:border-[#FF3358]"
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword((s) => !s)}
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#73737E] hover:text-white cursor-pointer"
+                      className="absolute right-3 top-1/2 -translate-y-1/2 px-2 py-1 text-[11px] font-medium text-[#9E9EA9] hover:text-white flex items-center gap-1 cursor-pointer"
                     >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      <span>{isBn ? (showPassword ? 'লুকান' : 'দেখুন') : showPassword ? 'Hide' : 'Show'}</span>
                     </button>
                   </div>
                 </div>
@@ -557,7 +717,7 @@ export const AuthModal: React.FC = () => {
                   type="submit"
                   className="w-full bg-[#FF3358] hover:bg-[#E6294B] text-white font-semibold py-3.5 rounded-xl transition-colors flex items-center justify-center gap-2 text-sm cursor-pointer mt-2"
                 >
-                  <span>Continue: Pick Music Categories</span>
+                  <span>{isBn ? 'এগিয়ে যান: গানের ধরন পছন্দ করুন' : 'Continue: Pick Music Categories'}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               </form>
@@ -572,12 +732,43 @@ export const AuthModal: React.FC = () => {
                       Which categories do you enjoy listening to?
                     </h3>
                     <p className="text-xs text-[#9E9EA9]">
-                      Pick 1 or more categories — your personalized Home feed starts with these sounds.
+                      Pick 1 or more categories — or choose a quick taste pack below.
                     </p>
                   </div>
                   <span className="text-xs font-mono tabular-nums text-[#FF3358] font-semibold">
                     {selectedCategories.length} selected
                   </span>
+                </div>
+
+                {/* 1-Tap Taste Starter Packs */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedCategories(['Bangla Rock & Band', 'Bangla Romantic & Adhunik', 'Coke Studio & Folk Fusion'])
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-[#D4D4DC] cursor-pointer"
+                  >
+                    + Bangla Favorites
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedCategories(['Lo-Fi & Night Chill', 'Indie & Acoustic', 'Jazz & Neo-Soul'])
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-[#D4D4DC] cursor-pointer"
+                  >
+                    + Late Night Study
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedCategories(['Global Pop & R&B', 'Bollywood & Sufi', 'Electronic & Synthwave'])
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-[#D4D4DC] cursor-pointer"
+                  >
+                    + Global Hits Mix
+                  </button>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[300px] overflow-y-auto pr-1">
@@ -613,7 +804,7 @@ export const AuthModal: React.FC = () => {
                   })}
                 </div>
 
-                <div className="flex items-center justify-between gap-3 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                   <button
                     type="button"
                     onClick={() => {
@@ -623,16 +814,25 @@ export const AuthModal: React.FC = () => {
                     className="px-4 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] text-xs font-semibold text-[#C5C5CE] flex items-center gap-1.5 cursor-pointer"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
-                    <span>Back</span>
+                    <span>{isBn ? 'পেছনে' : 'Back'}</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleStep2Next}
-                    className="flex-1 sm:flex-initial bg-[#FF3358] hover:bg-[#E6294B] text-white font-semibold px-6 py-2.5 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                  >
-                    <span>Next: Choose Creators</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
+                  <div className="flex items-center gap-2 flex-1 sm:flex-initial justify-end">
+                    <button
+                      type="button"
+                      onClick={handleQuickFinishSignUp}
+                      className="px-3 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-[#D4D4DC] cursor-pointer whitespace-nowrap"
+                    >
+                      {isBn ? 'অটো-বাছাই করে শেষ করুন' : 'Skip & Auto-Pick'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleStep2Next}
+                      className="bg-[#FF3358] hover:bg-[#E6294B] text-white font-semibold px-5 py-2.5 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <span>{isBn ? 'পরের ধাপ' : 'Next'}</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -714,17 +914,12 @@ export const AuthModal: React.FC = () => {
                           }`}
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
-                            {cr.avatarUrl ? (
-                              <CoverArt
-                                src={cr.avatarUrl}
-                                alt={cr.name}
-                                className="w-9 h-9 rounded-lg object-cover shrink-0"
-                              />
-                            ) : (
-                              <div className="w-9 h-9 rounded-lg bg-[#1C1C26] border border-white/[0.08] flex items-center justify-center font-display font-bold text-xs text-[#FF6B84] shrink-0">
-                                {cr.name.charAt(0).toUpperCase()}
-                              </div>
-                            )}
+                            <ArtistPortrait
+                              artistName={cr.name}
+                              initialSrc={cr.avatarUrl}
+                              className="w-9 h-9 rounded-lg object-cover object-top shrink-0"
+                              fallbackTextClassName="text-xs"
+                            />
                             <div className="min-w-0">
                               <div className="text-xs sm:text-sm font-semibold truncate">{cr.name}</div>
                               <div className="text-[11px] text-[#8E8E9B] truncate">
@@ -747,7 +942,7 @@ export const AuthModal: React.FC = () => {
                   )}
                 </div>
 
-                <div className="flex items-center justify-between gap-3 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                   <button
                     type="button"
                     onClick={() => {
@@ -757,13 +952,13 @@ export const AuthModal: React.FC = () => {
                     className="px-4 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] text-xs font-semibold text-[#C5C5CE] flex items-center gap-1.5 cursor-pointer"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
-                    <span>Back</span>
+                    <span>{isBn ? 'পেছনে' : 'Back'}</span>
                   </button>
                   <button
                     type="submit"
                     className="flex-1 sm:flex-initial bg-[#FF3358] hover:bg-[#E6294B] text-white font-semibold px-6 py-3 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
-                    <span>Build My Personalized Home</span>
+                    <span>{isBn ? 'সম্পন্ন করুন ও গান শুনুন' : 'Finish & Start Listening'}</span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                 </div>

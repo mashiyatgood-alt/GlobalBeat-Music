@@ -1,4 +1,4 @@
-import { CategoryOption, CreatorOption } from '../types';
+import { CategoryOption, CreatorOption, ContextRoutine } from '../types';
 
 export const MUSIC_CATEGORIES: CategoryOption[] = [
   {
@@ -255,4 +255,109 @@ export const MEMORY_SEARCH_CUES: Array<{ id: string; label: string; promptFragme
   { id: 'bangla-classic', label: 'Bangla Band Classic', promptFragment: 'Classic Bangladeshi band rock song' },
   { id: 'chorus', label: 'High-Energy Chorus', promptFragment: 'Memorable uplifting chorus everyone sings along to' },
   { id: 'sufi-soul', label: 'Sufi / Soulful Vocal', promptFragment: 'Deep soulful vocal tone with longing' },
+];
+
+export const MOOD_CAPSULES: Array<{
+  id: string;
+  label: string;
+  tagline: string;
+  query: string;
+  accentColor: string;
+  ambientHint: 'none' | 'rain' | 'vinyl' | 'night';
+}> = [
+  {
+    id: 'deep-focus',
+    label: 'Deep Focus Flow',
+    tagline: 'Zero-distraction beats & warm instrumentals',
+    query: 'Lo-Fi Chill Midnight Study Instrumental Focus',
+    accentColor: '#38BDF8',
+    ambientHint: 'rain',
+  },
+  {
+    id: 'late-night',
+    label: 'Late Night Drift',
+    tagline: 'Velvet synths, low voices & midnight roads',
+    query: 'The Weeknd After Hours Midnight R&B Synth',
+    accentColor: '#FF3358',
+    ambientHint: 'night',
+  },
+  {
+    id: 'rain-nostalgia',
+    label: 'Rain & Nostalgia',
+    tagline: 'Soft acoustic chords & unforgettable memories',
+    query: 'Tahsan Minar Acoustic Rain Bangla Melody',
+    accentColor: '#A78BFA',
+    ambientHint: 'rain',
+  },
+  {
+    id: 'bangla-soul',
+    label: 'Bangla Soul & Band',
+    tagline: 'Artcell, Warfaze, Arnob & Coke Studio anthems',
+    query: 'Artcell Oniket Prantor Coke Studio Bangla Arnob',
+    accentColor: '#FB7185',
+    ambientHint: 'vinyl',
+  },
+  {
+    id: 'sufi-heart',
+    label: 'Unspoken Longing',
+    tagline: 'Sufi echoes, Arijit ballads & warm strings',
+    query: 'Arijit Singh Atif Aslam Sufi Acoustic Ballad',
+    accentColor: '#F59E0B',
+    ambientHint: 'vinyl',
+  },
+  {
+    id: 'pure-adrenaline',
+    label: 'Pure Adrenaline',
+    tagline: 'Fast drops & unstoppable forward energy',
+    query: 'Linkin Park Electronic Workout High Energy Hits',
+    accentColor: '#10B981',
+    ambientHint: 'none',
+  },
+];
+
+export const CONTEXT_ROUTINES: ContextRoutine[] = [
+  {
+    id: 'routine-focus',
+    titleEn: 'Deep Focus & Study',
+    titleBn: 'পড়াশোনা ও কাজের মনোযোগ',
+    subtitleEn: 'Warm lo-fi + soft rain atmosphere',
+    subtitleBn: 'সফট রেইন সাউন্ড ও শান্ত লো-ফাই বিট',
+    query: 'Lo-Fi Chill Midnight Study Beats Instrumental',
+    ambientSound: 'rain',
+    enableCrossfade: true,
+    accentColor: '#38BDF8',
+  },
+  {
+    id: 'routine-drive',
+    titleEn: 'Journey & Long Drive',
+    titleBn: 'ভ্রমণ ও লং ড্রাইভ মোড',
+    subtitleEn: 'Seamless DJ crossfade + road hits',
+    subtitleBn: 'বিরতিহীন স্মুথ ক্রসফেড ও পপ রিদম',
+    query: 'The Weeknd Arijit Singh Long Drive Midnight Hits',
+    ambientSound: 'none',
+    enableCrossfade: true,
+    accentColor: '#FF3358',
+  },
+  {
+    id: 'routine-adda',
+    titleEn: 'Bangla Evening Adda',
+    titleBn: 'বিকেল ও সন্ধ্যার বাংলা আড্ডা',
+    subtitleEn: 'Coke Studio Bangla, Artcell & Tahsan',
+    subtitleBn: 'তাহসান, অর্ণব, আর্টসেল ও কোক স্টুডিও বাংলা',
+    query: 'Coke Studio Bangla Tahsan Artcell Arnob Acoustic',
+    ambientSound: 'vinyl',
+    enableCrossfade: true,
+    accentColor: '#FB7185',
+  },
+  {
+    id: 'routine-sleep',
+    titleEn: 'Deep Sleep & Unwind',
+    titleBn: 'রাতের শান্ত ঘুম ও রিলাক্স',
+    subtitleEn: 'Night ambience + slow piano acoustic',
+    subtitleBn: 'মৃদু পিয়ানো ও গভীর রাতের শান্ত পরিবেশ',
+    query: 'Soft Acoustic Piano Ambient Night Relax Melody',
+    ambientSound: 'night',
+    enableCrossfade: true,
+    accentColor: '#A78BFA',
+  },
 ];

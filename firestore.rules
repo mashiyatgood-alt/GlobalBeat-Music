@@ -1,0 +1,197 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'username',
+          'avatarUrl',
+          'bio',
+          'favoriteGenres',
+          'favoriteCreators',
+          'uiLang',
+          'siteLang',
+          'isDataSaver',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'username',
+          'avatarUrl',
+          'bio',
+          'favoriteGenres',
+          'favoriteCreators',
+          'uiLang',
+          'siteLang',
+          'isDataSaver',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && data.username is string
+        && data.username.size() >= 1
+        && data.username.size() <= 40
+        && data.username.matches('^[a-zA-Z0-9_.\\-]+$')
+        && data.avatarUrl is string
+        && data.avatarUrl.size() <= 512
+        && data.bio is string
+        && data.bio.size() <= 300
+        && data.favoriteGenres is list
+        && data.favoriteGenres.size() <= 20
+        && (data.favoriteGenres.size() == 0 || data.favoriteGenres[0] is string)
+        && data.favoriteCreators is list
+        && data.favoriteCreators.size() <= 30
+        && (data.favoriteCreators.size() == 0 || data.favoriteCreators[0] is string)
+        && data.uiLang in ['en', 'bn']
+        && data.siteLang is string
+        && data.siteLang.size() >= 2
+        && data.siteLang.size() <= 12
+        && data.isDataSaver is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLibraryState(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'likedTracks',
+          'playlists',
+          'listeningHistory',
+          'followedArtistIds',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'likedTracks',
+          'playlists',
+          'listeningHistory',
+          'followedArtistIds',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.likedTracks is list
+        && data.likedTracks.size() <= 150
+        && (data.likedTracks.size() == 0 || data.likedTracks[0] is map)
+        && data.playlists is list
+        && data.playlists.size() <= 40
+        && (data.playlists.size() == 0 || data.playlists[0] is map)
+        && data.listeningHistory is list
+        && data.listeningHistory.size() <= 200
+        && (data.listeningHistory.size() == 0 || data.listeningHistory[0] is map)
+        && data.followedArtistIds is list
+        && data.followedArtistIds.size() <= 80
+        && (data.followedArtistIds.size() == 0 || data.followedArtistIds[0] is string)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Minimal connection check probe required for SDK health check
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
+    // Owner-isolated listener profile
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'username',
+          'avatarUrl',
+          'bio',
+          'favoriteGenres',
+          'favoriteCreators',
+          'uiLang',
+          'siteLang',
+          'isDataSaver',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // Subcollection for cross-device library state
+      match /library/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && docId == 'state' && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(docId)
+          && docId == 'state'
+          && isOwner(userId)
+          && isValidLibraryState(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(docId)
+          && docId == 'state'
+          && isOwner(userId)
+          && isValidLibraryState(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'likedTracks',
+            'playlists',
+            'listeningHistory',
+            'followedArtistIds',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId) && isValidId(docId) && docId == 'state' && isOwner(userId);
+      }
+    }
+  }
+}

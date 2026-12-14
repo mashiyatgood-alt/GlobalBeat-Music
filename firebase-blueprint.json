@@ -1,0 +1,145 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private synced user account profile, taste calibration, and UI settings",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this profile",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "username": {
+          "type": "string",
+          "description": "Public handle without @",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_.\\-]+$"
+        },
+        "avatarUrl": {
+          "type": "string",
+          "description": "Avatar image URL (no oversized base64)",
+          "maxLength": 512
+        },
+        "bio": {
+          "type": "string",
+          "description": "Short listener bio",
+          "maxLength": 300
+        },
+        "favoriteGenres": {
+          "type": "array",
+          "description": "Bounded list of up to 20 preferred music genres"
+        },
+        "favoriteCreators": {
+          "type": "array",
+          "description": "Bounded list of up to 30 preferred creators/artists"
+        },
+        "uiLang": {
+          "type": "string",
+          "enum": ["en", "bn"],
+          "description": "Primary guide language preference"
+        },
+        "siteLang": {
+          "type": "string",
+          "description": "Active whole-site translation code",
+          "minLength": 2,
+          "maxLength": 12
+        },
+        "isDataSaver": {
+          "type": "boolean",
+          "description": "Whether background preloading is paused for bandwidth savings"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "username",
+        "avatarUrl",
+        "bio",
+        "favoriteGenres",
+        "favoriteCreators",
+        "uiLang",
+        "siteLang",
+        "isDataSaver",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserLibraryState": {
+      "title": "UserLibraryState",
+      "description": "Cross-device synchronized playlists, liked tracks, followed artists, and compact listening history",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this library state",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "likedTracks": {
+          "type": "array",
+          "description": "Up to 150 liked track metadata items"
+        },
+        "playlists": {
+          "type": "array",
+          "description": "Up to 40 user playlists"
+        },
+        "listeningHistory": {
+          "type": "array",
+          "description": "Up to 200 recent listening events for cross-device report sync"
+        },
+        "followedArtistIds": {
+          "type": "array",
+          "description": "Up to 80 followed artist IDs"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp"
+        }
+      },
+      "required": [
+        "ownerId",
+        "likedTracks",
+        "playlists",
+        "listeningHistory",
+        "followedArtistIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated synced listener profile and preferences"
+    },
+    "/users/{userId}/library/{docId}": {
+      "schema": { "$ref": "#/entities/UserLibraryState" },
+      "description": "Owner-isolated cross-device music library state (likes, playlists, history)"
+    }
+  }
+}

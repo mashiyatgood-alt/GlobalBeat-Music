@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'GlobalBeat Music',
-          short_name: 'GlobalBeat',
-          description: 'Stream and download full-length global music to listen offline anytime.',
+          name: 'ZUNELORA — Beyond the Sound.',
+          short_name: 'ZUNELORA',
+          description: 'ZUNELORA — Beyond the Sound. More than a place to listen. A place to feel.',
           theme_color: '#0A0A0D',
           background_color: '#0A0A0D',
           display: 'standalone',
@@ -45,9 +45,10 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
           navigateFallback: 'index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/__\//],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

@@ -1,4 +1,4 @@
-import type { Track } from '../types.ts';
+import type { Track, ListeningEvent, ListeningReport, ReportPeriod } from '../types.ts';
 
 export function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -7,7 +7,12 @@ export function formatDuration(seconds: number): string {
   const secs = total % 60;
   return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
 }
-
+export function computeSleepTimerRemainingSeconds(targetTimeMs: number | null, nowMs: number = Date.now()): number {
+  if (!targetTimeMs || typeof targetTimeMs !== 'number') return 0;
+  const remainingMs = targetTimeMs - nowMs;
+  if (remainingMs <= 0) return 0;
+  return Math.floor(remainingMs / 1000);
+}
 export function parseDurationSeconds(label: string): number {
   if (!label || typeof label !== 'string') return 0;
   const parts = label
@@ -52,20 +57,40 @@ const KNOWN_LABELS = [
   'desi music factory',
   'dm - desi music factory',
   't-series bhakti sagar',
+  'republic records',
+  'atlantic records',
+  'interscope records',
+  'universal music',
+  'warner music',
+  'coke studio bangla',
 ];
+
+const GENERIC_ARTIST_PLACEHOLDERS = new Set([
+  'unknown artist',
+  'youtube music',
+  'global streaming',
+  'global artist',
+  'studio artist',
+  'independent artist',
+  'soundcloud artist',
+  'global music',
+]);
 
 export function cleanLyricsQuery(title: string, artist: string): { title: string; artist: string } {
   let cleanArtist = (artist || '')
     .split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0]
     .replace(/\s*-\s*Topic$/i, '')
+    .replace(/VEVO$/i, '')
     .replace(/\s+/g, ' ')
     .trim();
 
   let cleanTitle = (title || '').trim();
 
+  const lowerArtist = cleanArtist.toLowerCase();
   const isLabel =
-    KNOWN_LABELS.some((l) => cleanArtist.toLowerCase().includes(l)) ||
-    /\b(records|music company|official channel|vevo)\b/i.test(cleanArtist);
+    KNOWN_LABELS.some((l) => lowerArtist === l || lowerArtist.includes(l)) ||
+    /\b(records|music company|official channel|entertainment)\b/i.test(cleanArtist) ||
+    GENERIC_ARTIST_PLACEHOLDERS.has(lowerArtist);
 
   if (isLabel) {
     cleanArtist = '';
@@ -396,5 +421,1227 @@ export function parseGeminiErrorMessage(rawMessage: string): string {
   return trimmed;
 }
 
+const VARIANT_MODIFIER_REGEX =
+  /\b(remix|lofi|lo-fi|slowed|reverb|nightcore|techno|instrumental|karaoke|cover|unplugged|mashup|sped\s*up|8d|bootleg|tribute|flip|ringtone|piano\s*version|guitar\s*version|dance\s*mix|acapella|orchestral|synthwave)\b/i;
+
+const TITLE_NOISE_WORDS = new Set([
+  'official',
+  'video',
+  'audio',
+  'song',
+  'lyrics',
+  'lyrical',
+  'music',
+  'full',
+  'hd',
+  '4k',
+  'mv',
+  'ft',
+  'feat',
+]);
+
+export function tokenizeMatchText(input: string): string[] {
+  return (input || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !TITLE_NOISE_WORDS.has(w));
+}
+
+function editDistanceOneOrZero(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a.length < 5 || b.length < 5) return false;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else {
+      edits++;
+      if (edits > 1) return false;
+      if (a.length > b.length) i++;
+      else if (b.length > a.length) j++;
+      else {
+        i++;
+        j++;
+      }
+    }
+  }
+  if (i < a.length || j < b.length) edits++;
+  return edits <= 1;
+}
+
+export function hasUnwantedVariant(candidate: Pick<Track, 'title' | 'artist' | 'album' | 'coverUrl'>, targetTitle: string): boolean {
+  const targetLower = (targetTitle || '').toLowerCase();
+  const candMeta = `${candidate.title || ''} ${candidate.album || ''}`.toLowerCase();
+
+  // Check explicit variant tags like (Techno), (Nightcore), (Lofi), Instrumental, Remix, Cover, Mashup
+  const candVariantMatch = candMeta.match(VARIANT_MODIFIER_REGEX);
+  if (candVariantMatch && !targetLower.includes(candVariantMatch[1].toLowerCase())) {
+    return true;
+  }
+
+  // Check coverUrl filename hints like "Instrumental" or "Lofi" when target doesn't ask for them
+  const coverLower = (candidate.coverUrl || '').toLowerCase();
+  if (
+    (coverLower.includes('instrumental') || coverLower.includes('nightcore') || coverLower.includes('karaoke') || coverLower.includes('lofi')) &&
+    !VARIANT_MODIFIER_REGEX.test(targetLower)
+  ) {
+    return true;
+  }
+
+  // Check mashup separator " x " in title (e.g. "Pal Pal X Haseen") when target doesn't have " x "
+  if (/\s+x\s+/i.test(candidate.title || '') && !/\s+x\s+/i.test(targetTitle || '')) {
+    return true;
+  }
+
+  return false;
+}
+
+export function scoreTrackMatch(
+  candidate: Track,
+  targetTitle: string,
+  targetArtist: string,
+  targetDurationSeconds = 0
+): number {
+  if (!candidate || !candidate.title) return 0;
+  if (hasUnwantedVariant(candidate, targetTitle)) return 0;
+
+  const targetTokens = tokenizeMatchText(targetTitle);
+  const candTitleTokens = tokenizeMatchText(candidate.title);
+  if (targetTokens.length === 0 || candTitleTokens.length === 0) return 0;
+
+  // Artist verification (mandatory whenever targetArtist is meaningful)
+  const cleanArtistInput = (targetArtist || '')
+    .replace(/\s*-\s*Topic$/i, '')
+    .replace(/VEVO$/i, '')
+    .trim();
+  const artistLower = cleanArtistInput.toLowerCase();
+  const hasMeaningfulArtist =
+    Boolean(cleanArtistInput) &&
+    !GENERIC_ARTIST_PLACEHOLDERS.has(artistLower) &&
+    !KNOWN_LABELS.some((l) => artistLower === l);
+
+  let artistMatched = false;
+  if (hasMeaningfulArtist) {
+    const targetArtistTokens = tokenizeMatchText(cleanArtistInput);
+    const candArtistTokens = tokenizeMatchText(`${candidate.artist} ${candidate.title}`);
+    if (targetArtistTokens.length > 0) {
+      artistMatched = targetArtistTokens.some((aTok) =>
+        candArtistTokens.some((cTok) => cTok === aTok || editDistanceOneOrZero(aTok, cTok))
+      );
+      if (!artistMatched) {
+        return 0;
+      }
+    }
+  }
+
+  // Whole-token title matching (no substring false positives)
+  let titleHits = 0;
+  for (const tok of targetTokens) {
+    const matched = candTitleTokens.some(
+      (cTok) => cTok === tok || (artistMatched && editDistanceOneOrZero(tok, cTok))
+    );
+    if (matched) titleHits++;
+  }
+
+  const titleRatio = titleHits / targetTokens.length;
+  if (titleRatio < 0.75) return 0;
+
+  // Reject bloated mashup titles like "Pal Pal ... Jukebox" when candidate has too many extra words
+  if (candTitleTokens.length > targetTokens.length + 4 && !artistMatched) {
+    return 0;
+  }
+
+  // Duration sanity check when both durations are known (>45s, skip 30s iTunes/Deezer previews)
+  let durationBonus = 0;
+  if (targetDurationSeconds > 45 && candidate.durationSeconds && candidate.durationSeconds > 0) {
+    const diff = Math.abs(candidate.durationSeconds - targetDurationSeconds);
+    if (diff > 35) return 0;
+    if (diff <= 12) durationBonus = 0.25;
+  }
+
+  const extraWordPenalty = Math.max(0, candTitleTokens.length - targetTokens.length) * 0.05;
+  const sourceBonus = candidate.source === 'jiosaavn' ? 0.12 : 0.06;
+  const exactBonus = targetTokens.join(' ') === candTitleTokens.join(' ') ? 0.35 : 0;
+
+  return Math.max(0, titleRatio + (artistMatched ? 0.45 : 0) + durationBonus + sourceBonus + exactBonus - extraWordPenalty);
+}
+
+export function rankSearchResults(tracks: Track[], query: string): Track[] {
+  const qTokens = tokenizeMatchText(query);
+  const queryHasVariant = VARIANT_MODIFIER_REGEX.test(query);
+
+  const computeRank = (t: Track): number => {
+    let score = 0;
+    const titleTokens = tokenizeMatchText(t.title);
+    const artistTokens = tokenizeMatchText(t.artist);
+    const combinedSet = new Set([...titleTokens, ...artistTokens]);
+
+    if (qTokens.length > 0) {
+      let matches = 0;
+      for (const q of qTokens) {
+        if (combinedSet.has(q) || [...combinedSet].some((tok) => editDistanceOneOrZero(q, tok))) {
+          matches++;
+        }
+      }
+      score += (matches / qTokens.length) * 100;
+    }
+
+    if (!queryHasVariant && hasUnwantedVariant(t, query)) {
+      score -= 85;
+    }
+
+    if (t.isFullTrack && t.audioUrl) score += 12;
+    else if (t.source === 'youtube') score += 10;
+    else if (t.audioUrl) score += 4;
+
+    if (t.coverUrl) score += 2;
+    return score;
+  };
+
+  return [...tracks].sort((a, b) => {
+    const diff = computeRank(b) - computeRank(a);
+    if (Math.abs(diff) > 0.01) return diff;
+    return (b.hypeCount || 0) - (a.hypeCount || 0);
+  });
+}
+
+export function doesYoutubeTitleMatchTrack(ytTitle: string, ytChannel: string, track: Track): boolean {
+  if (hasUnwantedVariant(track, ytTitle)) return false;
+  const cleaned = cleanLyricsQuery(track.title, track.artist);
+  const targetTokens = tokenizeMatchText(cleaned.title || track.title);
+  const ytCombined = `${ytTitle} ${ytChannel}`;
+  const ytTokens = tokenizeMatchText(ytCombined);
+  if (targetTokens.length === 0 || ytTokens.length === 0) return false;
+  const ytSet = new Set(ytTokens);
+  const hits = targetTokens.filter((t) => ytSet.has(t) || ytTokens.some((y) => editDistanceOneOrZero(t, y))).length;
+  if (hits / targetTokens.length < 0.6) return false;
+
+  const cleanArtist = (cleaned.artist || '')
+    .replace(/\s*-\s*Topic$/i, '')
+    .replace(/VEVO$/i, '')
+    .trim();
+  const artistLower = cleanArtist.toLowerCase();
+  const hasMeaningfulArtist =
+    Boolean(cleanArtist) &&
+    !GENERIC_ARTIST_PLACEHOLDERS.has(artistLower) &&
+    !KNOWN_LABELS.some((l) => artistLower === l);
+
+  if (hasMeaningfulArtist) {
+    const artistTokens = tokenizeMatchText(cleanArtist);
+    const ytCompact = ytCombined.toLowerCase().replace(/[^a-z0-9\p{L}\p{N}]/gu, '');
+    const artistMatched =
+      artistTokens.length === 0 ||
+      artistTokens.some(
+        (aTok) =>
+          ytSet.has(aTok) ||
+          ytTokens.some((y) => editDistanceOneOrZero(aTok, y)) ||
+          (aTok.length >= 4 && ytCompact.includes(aTok))
+      );
+    if (!artistMatched) return false;
+  }
+
+  return true;
+}
+
+export function computeListeningReport(
+  events: ListeningEvent[],
+  nowMs: number = Date.now(),
+  period: ReportPeriod = 'week'
+): ListeningReport {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const windowDays = period === 'week' ? 7 : period === 'month' ? 30 : 365;
+  const cutoff = nowMs - windowDays * DAY_MS;
+
+  const inRange = events.filter((e) => e.playedAt >= cutoff && e.playedAt <= nowMs + 60_000);
+
+  const trackMap = new Map<
+    string,
+    { trackId: string; title: string; artist: string; coverUrl: string; plays: number; seconds: number }
+  >();
+  const artistMap = new Map<string, { name: string; plays: number; seconds: number; coverUrl: string }>();
+  const genreMap = new Map<string, number>();
+  const hourBuckets = { Morning: 0, Afternoon: 0, Evening: 0, 'Late Night': 0 };
+
+  let totalSeconds = 0;
+  for (const ev of inRange) {
+    const dur = Math.max(0, Number(ev.durationSeconds) || 0);
+    totalSeconds += dur;
+
+    const existingTrack = trackMap.get(ev.trackId);
+    if (existingTrack) {
+      existingTrack.plays += 1;
+      existingTrack.seconds += dur;
+    } else {
+      trackMap.set(ev.trackId, {
+        trackId: ev.trackId,
+        title: ev.title,
+        artist: ev.artist,
+        coverUrl: ev.coverUrl,
+        plays: 1,
+        seconds: dur,
+      });
+    }
+
+    const primaryArtist = (ev.artist || 'Unknown Artist').split(',')[0].trim() || 'Unknown Artist';
+    const existingArtist = artistMap.get(primaryArtist.toLowerCase());
+    if (existingArtist) {
+      existingArtist.plays += 1;
+      existingArtist.seconds += dur;
+    } else {
+      artistMap.set(primaryArtist.toLowerCase(), {
+        name: primaryArtist,
+        plays: 1,
+        seconds: dur,
+        coverUrl: ev.coverUrl,
+      });
+    }
+
+    const g = (ev.genre || 'Global Streaming').trim() || 'Global Streaming';
+    genreMap.set(g, (genreMap.get(g) || 0) + 1);
+
+    const h = new Date(ev.playedAt).getHours();
+    if (h >= 5 && h < 12) hourBuckets.Morning += 1;
+    else if (h >= 12 && h < 17) hourBuckets.Afternoon += 1;
+    else if (h >= 17 && h < 22) hourBuckets.Evening += 1;
+    else hourBuckets['Late Night'] += 1;
+  }
+
+  // Consecutive listening streak up to today across all events
+  const activeDayKeys = new Set<string>();
+  const toDayKey = (ms: number) => {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  for (const ev of events) {
+    activeDayKeys.add(toDayKey(ev.playedAt));
+  }
+  let streakDays = 0;
+  let cursor = nowMs;
+  if (!activeDayKeys.has(toDayKey(cursor))) {
+    cursor -= DAY_MS;
+  }
+  while (activeDayKeys.has(toDayKey(cursor)) && streakDays < 365) {
+    streakDays += 1;
+    cursor -= DAY_MS;
+  }
+
+  let peakWindow = 'Evening';
+  let peakCount = -1;
+  for (const [label, count] of Object.entries(hourBuckets)) {
+    if (count > peakCount) {
+      peakCount = count;
+      peakWindow = count > 0 ? label : 'No activity yet';
+    }
+  }
+
+  const totalPlays = inRange.length;
+  const topTracks = Array.from(trackMap.values())
+    .sort((a, b) => b.plays - a.plays || b.seconds - a.seconds)
+    .slice(0, 5);
+  const topArtists = Array.from(artistMap.values())
+    .sort((a, b) => b.plays - a.plays || b.seconds - a.seconds)
+    .slice(0, 4);
+  const topGenres = Array.from(genreMap.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([genre, plays]) => ({
+      genre,
+      plays,
+      percent: totalPlays > 0 ? Math.round((plays / totalPlays) * 100) : 0,
+    }));
+
+  // Daily / period buckets
+  const dailyBuckets: Array<{ label: string; plays: number; minutes: number }> = [];
+  if (period === 'week') {
+    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    for (let offset = 6; offset >= 0; offset--) {
+      const targetMs = nowMs - offset * DAY_MS;
+      const key = toDayKey(targetMs);
+      const dayEvents = inRange.filter((e) => toDayKey(e.playedAt) === key);
+      const mins = Math.round(dayEvents.reduce((acc, e) => acc + (e.durationSeconds || 0), 0) / 60);
+      dailyBuckets.push({
+        label: dayNames[new Date(targetMs).getDay()],
+        plays: dayEvents.length,
+        minutes: mins,
+      });
+    }
+  } else if (period === 'month') {
+    for (let w = 3; w >= 0; w--) {
+      const end = nowMs - w * 7 * DAY_MS;
+      const start = end - 7 * DAY_MS;
+      const weekEvents = inRange.filter((e) => e.playedAt >= start && e.playedAt < end + 60_000);
+      const mins = Math.round(weekEvents.reduce((acc, e) => acc + (e.durationSeconds || 0), 0) / 60);
+      dailyBuckets.push({
+        label: `Wk ${4 - w}`,
+        plays: weekEvents.length,
+        minutes: mins,
+      });
+    }
+  } else {
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const nowDate = new Date(nowMs);
+    for (let m = 5; m >= 0; m--) {
+      const d = new Date(nowDate.getFullYear(), nowDate.getMonth() - m, 1);
+      const mEvents = inRange.filter((e) => {
+        const ed = new Date(e.playedAt);
+        return ed.getFullYear() === d.getFullYear() && ed.getMonth() === d.getMonth();
+      });
+      const mins = Math.round(mEvents.reduce((acc, e) => acc + (e.durationSeconds || 0), 0) / 60);
+      dailyBuckets.push({
+        label: monthNames[d.getMonth()],
+        plays: mEvents.length,
+        minutes: mins,
+      });
+    }
+  }
+
+  return {
+    period,
+    totalPlays,
+    totalSeconds,
+    uniqueTracks: trackMap.size,
+    uniqueArtists: artistMap.size,
+    streakDays,
+    peakWindow,
+    topTracks,
+    topArtists,
+    topGenres,
+    dailyBuckets,
+  };
+}
+
+export function getCircadianState(hour: number = new Date().getHours()): {
+  windowId: 'morning' | 'afternoon' | 'evening' | 'night';
+  greetingLabel: string;
+  moodSubtitle: string;
+  recommendedMoodId: string;
+  glowGradient: string;
+} {
+  if (hour >= 5 && hour < 12) {
+    return {
+      windowId: 'morning',
+      greetingLabel: 'Morning Clarity',
+      moodSubtitle: 'Ease into the day with crisp acoustics and calm momentum.',
+      recommendedMoodId: 'deep-focus',
+      glowGradient: 'radial-gradient(circle at 85% 15%, rgba(56, 189, 248, 0.14), transparent 55%)',
+    };
+  }
+  if (hour >= 12 && hour < 17) {
+    return {
+      windowId: 'afternoon',
+      greetingLabel: 'Afternoon Flow',
+      moodSubtitle: 'Steady rhythm to lock in and keep every thought moving.',
+      recommendedMoodId: 'deep-focus',
+      glowGradient: 'radial-gradient(circle at 85% 15%, rgba(16, 185, 129, 0.12), transparent 55%)',
+    };
+  }
+  if (hour >= 17 && hour < 22) {
+    return {
+      windowId: 'evening',
+      greetingLabel: 'Evening Unwind',
+      moodSubtitle: 'Let the day slow down—warm vocals, rain textures & familiar chords.',
+      recommendedMoodId: 'rain-nostalgia',
+      glowGradient: 'radial-gradient(circle at 85% 15%, rgba(255, 51, 88, 0.16), transparent 55%)',
+    };
+  }
+  return {
+    windowId: 'night',
+    greetingLabel: 'Late-Night Session',
+    moodSubtitle: 'Low lights, rich sub-bass, and unbroken silence outside your headphones.',
+    recommendedMoodId: 'late-night',
+    glowGradient: 'radial-gradient(circle at 85% 15%, rgba(167, 139, 250, 0.16), transparent 55%)',
+  };
+}
+
+export function computeTodayListeningStats(
+  events: ListeningEvent[],
+  nowMs: number = Date.now(),
+  goalMinutes = 30
+): { minutesToday: number; playsToday: number; goalMinutes: number; goalPercent: number } {
+  const nowDate = new Date(nowMs);
+  const startOfDay = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+  let totalSecs = 0;
+  let playsToday = 0;
+  for (const ev of events) {
+    if (ev.playedAt >= startOfDay && ev.playedAt <= nowMs + 60_000) {
+      playsToday += 1;
+      totalSecs += Math.max(0, Number(ev.durationSeconds) || 0);
+    }
+  }
+  const minutesToday = Math.round(totalSecs / 60);
+  const goalPercent = goalMinutes > 0 ? Math.min(100, Math.round((minutesToday / goalMinutes) * 100)) : 0;
+  return { minutesToday, playsToday, goalMinutes, goalPercent };
+}
+
+export function parseLrcLyrics(lrc: string): Array<{ time: number; text: string }> {
+  if (!lrc || typeof lrc !== 'string') return [];
+  const lines = lrc.split(/\r?\n/);
+  const parsed: Array<{ time: number; text: string }> = [];
+  const tagRegex = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+
+  for (const rawLine of lines) {
+    const matches = [...rawLine.matchAll(tagRegex)];
+    if (matches.length === 0) continue;
+    const text = rawLine.replace(tagRegex, '').trim();
+    if (!text) continue;
+
+    for (const m of matches) {
+      const mins = Number(m[1] || 0);
+      const secs = Number(m[2] || 0);
+      const fracRaw = m[3] || '0';
+      const frac = Number(fracRaw) / Math.pow(10, fracRaw.length);
+      const time = Number((mins * 60 + secs + frac).toFixed(2));
+      parsed.push({ time, text });
+    }
+  }
+
+  return parsed.sort((a, b) => a.time - b.time);
+}
+
+export function findActiveLyricIndex(
+  lines: Array<{ time: number; text: string }>,
+  currentTimeSeconds: number
+): number {
+  if (!lines || lines.length === 0) return -1;
+  let active = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].time <= currentTimeSeconds + 0.25) {
+      active = i;
+    } else {
+      break;
+    }
+  }
+  return active;
+}
+
+const ARTIST_TYPO_DICTIONARY: Array<[RegExp, string]> = [
+  [/\btahsn\b/gi, 'tahsan'],
+  [/\barijt\b/gi, 'arijit'],
+  [/\barjit\b/gi, 'arijit'],
+  [/\bartcel\b/gi, 'artcell'],
+  [/\bartcelll\b/gi, 'artcell'],
+  [/\bwarfa[sz]e\b/gi, 'warfaze'],
+  [/\bweeknd\b/gi, 'weeknd'],
+  [/\bweke?nd\b/gi, 'weeknd'],
+  [/\bcoke\s*stdu?io\b/gi, 'coke studio'],
+  [/\bcok\s*studio\b/gi, 'coke studio'],
+  [/\batf\s*aslam\b/gi, 'atif aslam'],
+  [/\batif\s*aslm\b/gi, 'atif aslam'],
+  [/\bpritm\b/gi, 'pritam'],
+  [/\bshreya\s*ghosal\b/gi, 'shreya ghoshal'],
+  [/\bar\s*rahmn\b/gi, 'ar rahman'],
+  [/\bhavib\b/gi, 'habib'],
+  [/\bminar\s*rahmna\b/gi, 'minar rahman'],
+  [/\bonikt\b/gi, 'oniket'],
+  [/\blofi\b/gi, 'lo-fi'],
+  [/\bcoldply\b/gi, 'coldplay'],
+  [/\bimagene\s*dragons\b/gi, 'imagine dragons'],
+  [/\btylor\s*swift\b/gi, 'taylor swift'],
+  [/\bed\s*sheran\b/gi, 'ed sheeran'],
+];
+
+export function normalizeSearchQueryTypos(query: string): {
+  normalized: string;
+  wasCorrected: boolean;
+} {
+  const original = (query || '').trim().replace(/\s+/g, ' ');
+  if (!original) return { normalized: '', wasCorrected: false };
+
+  let next = original;
+  for (const [pattern, replacement] of ARTIST_TYPO_DICTIONARY) {
+    next = next.replace(pattern, replacement);
+  }
+  // Collapse triple+ repeated ASCII letters down to two (e.g., "tahsaan" or "aloool") except roman numerals
+  next = next.replace(/([a-zA-Z])\1{2,}/g, '$1$1').trim();
+
+  return {
+    normalized: next,
+    wasCorrected: next.toLowerCase() !== original.toLowerCase(),
+  };
+}
+
+export function createReverbImpulseSamples(
+  sampleRate: number,
+  durationSeconds = 2.4,
+  decay = 2.6
+): Float32Array {
+  const length = Math.max(1, Math.floor(sampleRate * durationSeconds));
+  const impulse = new Float32Array(length);
+  for (let i = 0; i < length; i++) {
+    const n = i / length;
+    const envelope = Math.pow(1 - n, decay);
+    impulse[i] = (Math.random() * 2 - 1) * envelope;
+  }
+  return impulse;
+}
+
+export function encodeWavBytes(
+  channels: Float32Array[],
+  sampleRate: number
+): Uint8Array {
+  const numChannels = Math.max(1, Math.min(2, channels.length));
+  const numSamples = channels[0]?.length || 0;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = numSamples * blockAlign;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeString = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeString(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    for (let ch = 0; ch < numChannels; ch++) {
+      const sample = Math.max(-1, Math.min(1, channels[ch][i] || 0));
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+      offset += 2;
+    }
+  }
+
+  return new Uint8Array(buffer);
+}
+
+export function applyLyricTimeOffset(
+  lines: Array<{ time: number; text: string }>,
+  offsetSeconds: number
+): Array<{ time: number; text: string }> {
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  const safeOffset = Number.isFinite(offsetSeconds) ? offsetSeconds : 0;
+  return lines.map((line) => ({
+    ...line,
+    time: Number(Math.max(0, line.time + safeOffset).toFixed(2)),
+  }));
+}
+
+export type LibrarySortMode = 'recent' | 'title' | 'artist' | 'hype';
+
+export function filterAndSortLibraryTracks(
+  tracks: Track[],
+  query = '',
+  genre = 'All',
+  sortBy: LibrarySortMode = 'recent'
+): Track[] {
+  const filtered = filterTracks(tracks, query, genre);
+  if (sortBy === 'recent') return filtered;
+  return [...filtered].sort((a, b) => {
+    if (sortBy === 'title') {
+      return a.title.localeCompare(b.title);
+    }
+    if (sortBy === 'artist') {
+      return a.artist.localeCompare(b.artist) || a.title.localeCompare(b.title);
+    }
+    return (b.hypeCount || 0) - (a.hypeCount || 0);
+  });
+}
+
+export function createLocalAudioTrack(
+  id: string,
+  fileName: string,
+  objectUrl: string,
+  durationSeconds = 0,
+  sizeBytes = 0
+): Track {
+  const cleanedName = (fileName || 'Audio Track')
+    .replace(/\.[^/.]+$/, '')
+    .replace(/_/g, ' ')
+    .trim();
+  const dashSplit = cleanedName.split(/\s+-\s+/);
+  const hasArtistPrefix = dashSplit.length >= 2 && dashSplit[0].trim().length > 0 && dashSplit[1].trim().length > 0;
+  const artist = hasArtistPrefix ? dashSplit[0].trim() : 'Local Device File';
+  const title = hasArtistPrefix ? dashSplit.slice(1).join(' - ').trim() : cleanedName || 'Audio Track';
+  const safeDur = Number.isFinite(durationSeconds) && durationSeconds > 0 ? Math.round(durationSeconds) : 0;
+
+  return {
+    id,
+    title,
+    artist,
+    album: sizeBytes > 0 ? `Local File · ${formatBytes(sizeBytes)}` : 'Local Audio File',
+    genre: 'Local Upload',
+    duration: safeDur > 0 ? formatDuration(safeDur) : '0:00',
+    durationSeconds: safeDur,
+    coverUrl: '/src/assets/images/cover_midnight_vinyl_1796479487604.jpg',
+    audioUrl: objectUrl,
+    source: 'local',
+    isFullTrack: true,
+    lyrics: '',
+    hypeCount: 1,
+    likesCount: 1,
+    year: new Date().getFullYear(),
+    isLiked: true,
+  };
+}
+
+export interface AdaptiveRecommendationParams {
+  favoriteGenres?: string[];
+  favoriteCreators?: string[];
+  categoryQueryLookup?: Record<string, string>;
+  listeningHistory?: ListeningEvent[];
+  likedTracks?: Track[];
+  followedArtistNames?: string[];
+  circadianWindow?: 'morning' | 'afternoon' | 'evening' | 'night';
+  seedIndex?: number;
+}
+
+const CIRCADIAN_QUERY_HINTS: Record<'morning' | 'afternoon' | 'evening' | 'night', string> = {
+  morning: 'Morning Acoustic Indie Calm Hits',
+  afternoon: 'Afternoon Pop Indie Flow',
+  evening: 'Evening Soulful Romantic Acoustics',
+  night: 'Late Night Lo-Fi Chill Deep Vocals',
+};
+
+export function buildAdaptiveRecommendationQueries(
+  params: AdaptiveRecommendationParams
+): { queries: string[]; basisLabel: string; topLiveArtists: string[]; topLiveGenres: string[] } {
+  const {
+    favoriteGenres = [],
+    favoriteCreators = [],
+    categoryQueryLookup = {},
+    listeningHistory = [],
+    likedTracks = [],
+    followedArtistNames = [],
+    circadianWindow = 'evening',
+    seedIndex = 0,
+  } = params;
+
+  const artistWeights = new Map<string, { label: string; score: number }>();
+  const genreWeights = new Map<string, { label: string; score: number }>();
+
+  const boostArtist = (rawArtist: string, weight: number) => {
+    const primary = (rawArtist || '').split(',')[0].replace(/\s*-\s*Topic$/i, '').trim();
+    if (!primary || primary.length < 2 || /unknown|local device/i.test(primary)) return;
+    const key = primary.toLowerCase();
+    const cur = artistWeights.get(key);
+    if (cur) cur.score += weight;
+    else artistWeights.set(key, { label: primary, score: weight });
+  };
+
+  const boostGenre = (rawGenre: string, weight: number) => {
+    const clean = (rawGenre || '').trim();
+    if (!clean || /local upload|global streaming|all/i.test(clean)) return;
+    const key = clean.toLowerCase();
+    const cur = genreWeights.get(key);
+    if (cur) cur.score += weight;
+    else genreWeights.set(key, { label: clean, score: weight });
+  };
+
+  // Weight recent listening history with recency decay (latest plays carry highest weight)
+  listeningHistory.slice(0, 20).forEach((ev, idx) => {
+    const recencyWeight = Math.max(2, 16 - idx);
+    boostArtist(ev.artist, recencyWeight);
+    boostGenre(ev.genre, Math.max(1, Math.round(recencyWeight * 0.55)));
+  });
+
+  // Explicit liked songs reflect persistent affinity
+  for (const t of likedTracks.slice(0, 15)) {
+    if (t.isLiked) {
+      boostArtist(t.artist, 11);
+      boostGenre(t.genre, 6);
+    }
+  }
+
+  // Explicitly followed artists
+  for (const name of followedArtistNames.slice(0, 6)) {
+    boostArtist(name, 10);
+  }
+
+  // Profile creators & genres baseline
+  for (const creator of favoriteCreators.slice(0, 6)) {
+    boostArtist(creator, 8);
+  }
+  for (const genre of favoriteGenres.slice(0, 6)) {
+    boostGenre(genre, 7);
+  }
+
+  const rankedArtists = Array.from(artistWeights.values())
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.label);
+
+  const rankedGenres = Array.from(genreWeights.values())
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.label);
+
+  const candidateQueries: string[] = [];
+  const pushUniqueQuery = (q: string) => {
+    const clean = q.trim();
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (!candidateQueries.some((existing) => existing.toLowerCase() === lower)) {
+      candidateQueries.push(clean);
+    }
+  };
+
+  // Include top live + profile artists (rotate slight tail on seedIndex > 0 so refreshes yield fresh discoveries)
+  const primaryArtists = rankedArtists.slice(0, 2);
+  primaryArtists.forEach(pushUniqueQuery);
+
+  if (rankedArtists.length > 2) {
+    const rotatingIdx = 2 + (Math.abs(seedIndex) % Math.max(1, rankedArtists.length - 2));
+    pushUniqueQuery(rankedArtists[rotatingIdx]);
+  }
+
+  for (const g of rankedGenres.slice(0, 2)) {
+    pushUniqueQuery(categoryQueryLookup[g] || g);
+  }
+
+  // Anchor with current circadian time-of-day vibe when seed moves or when slots remain
+  const circadianHint = CIRCADIAN_QUERY_HINTS[circadianWindow] || CIRCADIAN_QUERY_HINTS.evening;
+  if (candidateQueries.length < 4 || seedIndex % 2 === 1) {
+    pushUniqueQuery(circadianHint);
+  }
+
+  if (candidateQueries.length === 0) {
+    pushUniqueQuery('Global Top Hits');
+    pushUniqueQuery('Coke Studio Bangla');
+    pushUniqueQuery(circadianHint);
+  }
+
+  const topHighlight = rankedArtists.slice(0, 2);
+  const windowLabel =
+    circadianWindow === 'morning'
+      ? 'Morning'
+      : circadianWindow === 'afternoon'
+      ? 'Afternoon'
+      : circadianWindow === 'night'
+      ? 'Late-Night'
+      : 'Evening';
+
+  const basisLabel =
+    listeningHistory.length > 0 && topHighlight.length > 0
+      ? `Continuously adapting to ${topHighlight.join(' & ')} and your ${windowLabel} session`
+      : topHighlight.length > 0
+      ? `Shaped live by ${topHighlight.join(', ')} & ${windowLabel} picks`
+      : `Continuously evolving with ${windowLabel} global discoveries`;
+
+  return {
+    queries: candidateQueries.slice(0, 4),
+    basisLabel,
+    topLiveArtists: rankedArtists.slice(0, 4),
+    topLiveGenres: rankedGenres.slice(0, 4),
+  };
+}
+
+export function rankTracksForUserAdaptive(
+  tracks: Track[],
+  params: {
+    favoriteGenres?: string[];
+    favoriteCreators?: string[];
+    listeningHistory?: ListeningEvent[];
+    likedTracks?: Track[];
+  }
+): Track[] {
+  const {
+    favoriteGenres = [],
+    favoriteCreators = [],
+    listeningHistory = [],
+    likedTracks = [],
+  } = params;
+
+  const recentArtists = listeningHistory.slice(0, 10).map((e, i) => ({
+    name: e.artist.split(',')[0].trim().toLowerCase(),
+    weight: Math.max(15, 70 - i * 5),
+  }));
+  const likedArtists = new Set(
+    likedTracks
+      .filter((t) => t.isLiked)
+      .map((t) => t.artist.split(',')[0].trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const creatorsLower = favoriteCreators.map((c) => c.trim().toLowerCase()).filter(Boolean);
+  const genresLower = favoriteGenres
+    .flatMap((g) => g.toLowerCase().split(/[&,]/))
+    .map((token) => token.trim())
+    .filter((token) => token.length >= 3);
+
+  const scoreTrack = (t: Track): number => {
+    let score = 0;
+    const artistLower = t.artist.toLowerCase();
+    const titleLower = t.title.toLowerCase();
+    const genreLower = t.genre.toLowerCase();
+    const albumLower = t.album.toLowerCase();
+
+    for (const c of creatorsLower) {
+      if (artistLower.includes(c) || titleLower.includes(c)) score += 95;
+    }
+    for (const ra of recentArtists) {
+      if (ra.name && artistLower.includes(ra.name)) score += ra.weight;
+    }
+    for (const la of likedArtists) {
+      if (la && artistLower.includes(la)) score += 45;
+    }
+    for (const g of genresLower) {
+      if (genreLower.includes(g) || albumLower.includes(g) || titleLower.includes(g)) {
+        score += 22;
+      }
+    }
+    if (t.isFullTrack && t.audioUrl) score += 12;
+    return score;
+  };
+
+  return [...tracks].sort((a, b) => {
+    const diff = scoreTrack(b) - scoreTrack(a);
+    if (diff !== 0) return diff;
+    return (b.hypeCount || 0) - (a.hypeCount || 0);
+  });
+}
+
+export interface HypeLeaderboardEntry {
+  id: string;
+  track: Track;
+  playsCount: number;
+  likesCount: number;
+  hypeCount: number;
+  baseMomentum: number;
+  liveScore: number;
+  lastActivityAt: number;
+}
+
+export function computeLiveHypeScore(entry: {
+  playsCount?: number;
+  likesCount?: number;
+  hypeCount?: number;
+  baseMomentum?: number;
+}): number {
+  const plays = Math.max(0, Number(entry.playsCount || 0));
+  const likes = Math.max(0, Number(entry.likesCount || 0));
+  const hypes = Math.max(0, Number(entry.hypeCount || 0));
+  const base = Math.max(0, Number(entry.baseMomentum || 0));
+  return Math.round(base + plays * 3 + likes * 6 + hypes * 10);
+}
+
+export function mergeHypeLeaderboardEntries(entries: HypeLeaderboardEntry[]): HypeLeaderboardEntry[] {
+  const byKey = new Map<string, HypeLeaderboardEntry>();
+
+  for (const item of entries) {
+    if (!item?.track?.title || !item?.track?.artist) continue;
+    const dedupeKey = `${item.track.title.trim().toLowerCase()}__${item.track.artist.trim().toLowerCase()}`;
+    const existing = byKey.get(dedupeKey);
+    const normalizedScore = computeLiveHypeScore(item);
+
+    if (!existing) {
+      byKey.set(dedupeKey, {
+        ...item,
+        liveScore: normalizedScore,
+      });
+    } else {
+      const mergedPlays = Math.max(existing.playsCount, item.playsCount);
+      const mergedLikes = Math.max(existing.likesCount, item.likesCount);
+      const mergedHypes = Math.max(existing.hypeCount, item.hypeCount);
+      const mergedBase = Math.max(existing.baseMomentum, item.baseMomentum);
+      const bestTrack =
+        item.track.isFullTrack && !existing.track.isFullTrack
+          ? { ...item.track, hypeCount: mergedHypes, likesCount: mergedLikes }
+          : { ...existing.track, hypeCount: mergedHypes, likesCount: mergedLikes };
+
+      byKey.set(dedupeKey, {
+        id: bestTrack.id,
+        track: bestTrack,
+        playsCount: mergedPlays,
+        likesCount: mergedLikes,
+        hypeCount: mergedHypes,
+        baseMomentum: mergedBase,
+        liveScore: computeLiveHypeScore({
+          playsCount: mergedPlays,
+          likesCount: mergedLikes,
+          hypeCount: mergedHypes,
+          baseMomentum: mergedBase,
+        }),
+        lastActivityAt: Math.max(existing.lastActivityAt, item.lastActivityAt),
+      });
+    }
+  }
+
+  return Array.from(byKey.values()).sort(
+    (a, b) => b.liveScore - a.liveScore || b.hypeCount - a.hypeCount || b.lastActivityAt - a.lastActivityAt
+  );
+}
+
+const SPOOF_PARODY_TITLE_REGEX =
+  /\b(masala|parody|tribute|karaoke|ringtone|8d|mashup|megamix|remix\s+mix|type\s+beat|cover\s+by|spoof|funny\s+version|dj\s+mix|non\s*stop|made\s+famous\s+by|in\s+the\s+style\s+of)\b/i;
+
+export function extractPrimaryArtistName(rawArtist: string): string {
+  const cleaned = (rawArtist || '')
+    .split(/,|;|\bfeat\.?\b|\bft\.?\b/i)[0]
+    .replace(/\s*-\s*Topic$/i, '')
+    .replace(/VEVO$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.length < 2) return '';
+  const lower = cleaned.toLowerCase();
+  if (GENERIC_ARTIST_PLACEHOLDERS.has(lower) || /local device|unknown artist|various artists/i.test(lower)) {
+    return '';
+  }
+  return cleaned;
+}
+
+export function isCleanOfficialArtistTrack(
+  track: Pick<Track, 'title' | 'artist' | 'album' | 'coverUrl'>,
+  artistName?: string
+): boolean {
+  if (!track || !track.title) return false;
+  const titleAndAlbum = `${track.title} ${track.album || ''}`;
+  if (SPOOF_PARODY_TITLE_REGEX.test(titleAndAlbum)) {
+    return false;
+  }
+  if (hasUnwantedVariant(track, '')) {
+    return false;
+  }
+  if (!artistName || !artistName.trim()) {
+    return true;
+  }
+
+  const targetLower = artistName.trim().toLowerCase();
+  const trackArtistPrimary = extractPrimaryArtistName(track.artist).toLowerCase();
+  const trackArtistFull = (track.artist || '').toLowerCase();
+  const targetTokens = tokenizeMatchText(targetLower);
+  const artistTokens = tokenizeMatchText(trackArtistFull);
+
+  // Check artist affiliation cleanly (either substring match on artist field or whole-token overlap)
+  const directArtistMatch =
+    (trackArtistPrimary && (trackArtistPrimary === targetLower || trackArtistFull.includes(targetLower) || targetLower.includes(trackArtistPrimary))) ||
+    (targetTokens.length > 0 && targetTokens.every((t) => artistTokens.includes(t)));
+
+  if (!directArtistMatch) {
+    return false;
+  }
+
+  // Reject spam titles that cram the artist name into a meme/compilation title while claiming to be the artist
+  if (/\b(meme|roast|reaction|tik\s*tok|reels|status|dialogue)\b/i.test(titleAndAlbum)) {
+    return false;
+  }
+
+  return true;
+}
+
+export interface ObsessedArtistParams {
+  listeningHistory?: ListeningEvent[];
+  likedTracks?: Track[];
+  recentlyPlayed?: Track[];
+  followedArtistIds?: string[];
+  favoriteCreators?: string[];
+  circadianWindow?: 'morning' | 'afternoon' | 'evening' | 'night';
+  nowMs?: number;
+}
+
+export interface ObsessedArtistProfile {
+  artistName: string;
+  score: number;
+  recentPlaysCount: number;
+  likedCount: number;
+  dominancePercent: number;
+  behavioralSignal: 'replay-loop' | 'emotional-anchor' | 'immersion' | 'chosen-muse';
+  behaviorSubtitle: string;
+  moodTag: string;
+}
+
+const CIRCADIAN_SANCTUARY_PHRASE: Record<'morning' | 'afternoon' | 'evening' | 'night', string> = {
+  morning: 'morning focus',
+  afternoon: 'daytime flow',
+  evening: 'evening wind-down',
+  night: 'late-night sanctuary',
+};
+
+export function computeObsessedArtistProfile(params: ObsessedArtistParams): ObsessedArtistProfile | null {
+  const {
+    listeningHistory = [],
+    likedTracks = [],
+    recentlyPlayed = [],
+    followedArtistIds = [],
+    favoriteCreators = [],
+    circadianWindow = 'evening',
+    nowMs = Date.now(),
+  } = params;
+
+  const map = new Map<
+    string,
+    {
+      name: string;
+      score: number;
+      recentPlaysCount: number;
+      likedCount: number;
+      consecutiveStreak: number;
+      hasReplaySignal: boolean;
+    }
+  >();
+
+  const ensureEntry = (rawName: string) => {
+    const clean = extractPrimaryArtistName(rawName);
+    if (!clean) return null;
+    const key = clean.toLowerCase();
+    let entry = map.get(key);
+    if (!entry) {
+      entry = {
+        name: clean,
+        score: 0,
+        recentPlaysCount: 0,
+        likedCount: 0,
+        consecutiveStreak: 0,
+        hasReplaySignal: false,
+      };
+      map.set(key, entry);
+    }
+    return entry;
+  };
+
+  // 1. Behavioral Recency + Dopamine Replay Loop over actual listening history
+  const recentWindowCutoff = nowMs - 7 * 24 * 3600_000;
+  let lastArtistKey = '';
+  const sortedHistory = [...listeningHistory]
+    .filter((ev) => ev && ev.playedAt <= nowMs + 60_000)
+    .sort((a, b) => b.playedAt - a.playedAt)
+    .slice(0, 60);
+
+  sortedHistory.forEach((ev, idx) => {
+    const entry = ensureEntry(ev.artist);
+    if (!entry) return;
+    const ageHours = Math.max(0, (nowMs - ev.playedAt) / 3600_000);
+    // Exponential recency decay (~18h half-life mood anchor)
+    const recencyWeight = 16 * Math.exp(-ageHours / 18) + 4;
+    entry.score += recencyWeight;
+
+    if (ev.playedAt >= recentWindowCutoff || idx < 15) {
+      entry.recentPlaysCount += 1;
+    }
+
+    const key = entry.name.toLowerCase();
+    // Consecutive replay streak bonus (Peak-End & earworm fixation)
+    if (idx < 8 && lastArtistKey === key) {
+      entry.consecutiveStreak += 1;
+      entry.score += 10;
+      entry.hasReplaySignal = true;
+    } else if (entry.recentPlaysCount >= 2) {
+      entry.score += 6;
+      entry.hasReplaySignal = true;
+    }
+    lastArtistKey = key;
+  });
+
+  // Gentle reinforcement from recentlyPlayed if listeningHistory is sparse
+  if (sortedHistory.length === 0) {
+    recentlyPlayed.slice(0, 8).forEach((t, idx) => {
+      const entry = ensureEntry(t.artist);
+      if (!entry) return;
+      entry.score += Math.max(8, 22 - idx * 2);
+      entry.recentPlaysCount += 1;
+    });
+  }
+
+  // 2. Emotional Ownership: explicitly liked tracks signal deep attachment
+  for (const t of likedTracks) {
+    if (!t?.isLiked) continue;
+    const entry = ensureEntry(t.artist);
+    if (!entry) continue;
+    entry.likedCount += 1;
+    entry.score += 14;
+  }
+
+  // 3. Explicit Chosen Creators (Taste Profile baseline)
+  favoriteCreators.forEach((creator, idx) => {
+    const entry = ensureEntry(creator);
+    if (!entry) return;
+    entry.score += 18 + (idx === 0 ? 6 : 0);
+  });
+
+  // 4. Followed Artist profiles (moderate baseline so explicit creators/plays win naturally)
+  for (const id of followedArtistIds) {
+    const entry = ensureEntry(id);
+    if (!entry) continue;
+    entry.score += 7;
+  }
+
+  const ranked = Array.from(map.values()).sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.recentPlaysCount - a.recentPlaysCount ||
+      b.likedCount - a.likedCount ||
+      a.name.localeCompare(b.name)
+  );
+
+  const winner = ranked[0];
+  if (!winner) return null;
+
+  const totalScore = ranked.reduce((acc, item) => acc + item.score, 0);
+  const dominancePercent = totalScore > 0 ? Math.min(99, Math.max(12, Math.round((winner.score / totalScore) * 100))) : 100;
+  const circadianPhrase = CIRCADIAN_SANCTUARY_PHRASE[circadianWindow] || 'listening sanctuary';
+
+  let behavioralSignal: ObsessedArtistProfile['behavioralSignal'] = 'chosen-muse';
+  let behaviorSubtitle = `Tuned to your chosen signature voice — unbroken audio, video & mood radio.`;
+  let moodTag = 'Chosen Muse';
+
+  if (winner.recentPlaysCount >= 3 || winner.hasReplaySignal) {
+    behavioralSignal = 'replay-loop';
+    moodTag = `${winner.recentPlaysCount}x Replay Loop`;
+    behaviorSubtitle = `Your #1 vocal fixation right now — ${winner.recentPlaysCount} recent plays anchoring your ${circadianPhrase}.`;
+  } else if (winner.recentPlaysCount >= 1 && winner.likedCount >= 1) {
+    behavioralSignal = 'emotional-anchor';
+    moodTag = 'Emotional Anchor';
+    behaviorSubtitle = `${winner.recentPlaysCount} recent play${winner.recentPlaysCount > 1 ? 's' : ''} & ${winner.likedCount} saved favorite${winner.likedCount > 1 ? 's' : ''} shaping your ${circadianPhrase}.`;
+  } else if (winner.recentPlaysCount >= 1) {
+    behavioralSignal = 'immersion';
+    moodTag = `${dominancePercent}% Session Share`;
+    behaviorSubtitle = `Leading your current listening momentum (${dominancePercent}% focus) in this ${circadianPhrase}.`;
+  } else if (winner.likedCount >= 1) {
+    behavioralSignal = 'emotional-anchor';
+    moodTag = `${winner.likedCount} Saved`;
+    behaviorSubtitle = `Anchored by your saved favorites — queued cleanly around ${winner.name}.`;
+  }
+
+  return {
+    artistName: winner.name,
+    score: Math.round(winner.score * 10) / 10,
+    recentPlaysCount: winner.recentPlaysCount,
+    likedCount: winner.likedCount,
+    dominancePercent,
+    behavioralSignal,
+    behaviorSubtitle,
+    moodTag,
+  };
+}
+
+export function pickCleanHeroTrackForArtist(tracks: Track[], artistName: string): Track | null {
+  if (!Array.isArray(tracks) || tracks.length === 0 || !artistName.trim()) return null;
+
+  const cleanCandidates = tracks.filter((t) => isCleanOfficialArtistTrack(t, artistName));
+  if (cleanCandidates.length === 0) return null;
+
+  const scoreCandidate = (t: Track): number => {
+    let s = 0;
+    if (t.isFullTrack && t.audioUrl) s += 45;
+    else if (t.audioUrl) s += 20;
+    if (t.coverUrl) s += 12;
+    if (t.youtubeId) s += 8;
+    // Prefer crisp single titles without noisy brackets
+    if (!/[()[\]]/.test(t.title)) s += 15;
+    s += Math.min(25, Math.floor((t.hypeCount || 0) / 10));
+    s += Math.min(15, Math.floor((t.likesCount || 0) / 5));
+    return s;
+  };
+
+  return [...cleanCandidates].sort((a, b) => scoreCandidate(b) - scoreCandidate(a))[0] || null;
+}
 
 

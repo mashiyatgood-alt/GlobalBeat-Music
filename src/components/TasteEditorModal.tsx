@@ -4,7 +4,7 @@ import { Check, Loader2, Search, Sliders, X } from 'lucide-react';
 import { CREATORS_DIRECTORY, MUSIC_CATEGORIES } from '../data/tasteCatalog';
 import { CreatorOption } from '../types';
 import { filterCreatorsDirectory } from '../utils/musicLogic';
-import { CoverArt } from './CoverArt';
+import { ArtistPortrait } from './ArtistPortrait';
 
 export const TasteEditorModal: React.FC<{ isOpen: boolean; onClose: () => void }> = ({
   isOpen,
@@ -186,14 +186,13 @@ export const TasteEditorModal: React.FC<{ isOpen: boolean; onClose: () => void }
                       : 'bg-[#0A0A0D] border-white/[0.08] text-[#B5B5C0] hover:text-white'
                   }`}
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    {cr.avatarUrl ? (
-                      <CoverArt src={cr.avatarUrl} alt={cr.name} className="w-7 h-7 rounded-lg object-cover shrink-0" />
-                    ) : (
-                      <div className="w-7 h-7 rounded-lg bg-[#1A1A22] flex items-center justify-center text-[11px] font-bold text-[#FF6B84] shrink-0">
-                        {cr.name.charAt(0).toUpperCase()}
-                      </div>
-                    )}
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <ArtistPortrait
+                      artistName={cr.name}
+                      initialSrc={cr.avatarUrl}
+                      className="w-8 h-8 rounded-lg object-cover object-top shrink-0"
+                      fallbackTextClassName="text-[11px]"
+                    />
                     <div className="min-w-0">
                       <div className="text-xs font-semibold truncate">{cr.name}</div>
                       <div className="text-[10px] text-[#73737E] truncate">{cr.genre}</div>

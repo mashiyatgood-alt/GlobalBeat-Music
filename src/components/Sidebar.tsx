@@ -8,6 +8,7 @@ export const Sidebar: React.FC<{ onOpenAIModal: () => void }> = ({ onOpenAIModal
     activeTab,
     setActiveTab,
     playlists,
+    selectedPlaylistDetail,
     setSelectedPlaylistDetail,
     setSelectedTrackDetail,
     setSearchInitialMode,
@@ -37,9 +38,14 @@ export const Sidebar: React.FC<{ onOpenAIModal: () => void }> = ({ onOpenAIModal
         <div className="w-8 h-8 rounded-lg bg-[#FF3358] flex items-center justify-center text-white shrink-0">
           <Disc3 className="w-4 h-4" />
         </div>
-        <span className="font-display font-bold text-lg tracking-tight text-[#F5F4F0] whitespace-nowrap">
-          GlobalBeat
-        </span>
+        <div className="min-w-0 leading-tight">
+          <span className="block font-display font-bold text-lg tracking-tight text-[#F5F4F0] whitespace-nowrap leading-none">
+            ZUNELORA
+          </span>
+          <span className="block text-[10px] tracking-[0.04em] text-[#9E9EA9] whitespace-nowrap mt-1 leading-none">
+            Beyond the Sound.
+          </span>
+        </div>
       </div>
 
       <nav className="p-3 space-y-1" aria-label="Primary navigation">
@@ -85,7 +91,7 @@ export const Sidebar: React.FC<{ onOpenAIModal: () => void }> = ({ onOpenAIModal
         <div className="text-xs font-semibold text-[#73737E] mb-2.5">Playlists</div>
         <div className="space-y-1">
           {playlists.map((pl) => {
-            const isSelected = activeTab === 'playlist';
+            const isSelected = activeTab === 'playlist' && selectedPlaylistDetail?.id === pl.id;
             return (
               <button
                 key={pl.id}
@@ -96,10 +102,10 @@ export const Sidebar: React.FC<{ onOpenAIModal: () => void }> = ({ onOpenAIModal
                   setActiveTab('playlist');
                 }}
                 className={`w-full text-left px-2.5 py-2 rounded-lg text-sm truncate transition-colors flex items-center gap-2.5 cursor-pointer ${
-                  isSelected ? 'text-[#F5F4F0]' : 'text-[#9E9EA9] hover:text-white hover:bg-white/[0.04]'
+                  isSelected ? 'bg-white/[0.08] text-white font-semibold' : 'text-[#9E9EA9] hover:text-white hover:bg-white/[0.04]'
                 }`}
               >
-                <ListMusic className="w-3.5 h-3.5 text-[#73737E] shrink-0" />
+                <ListMusic className={`w-3.5 h-3.5 shrink-0 ${isSelected ? 'text-[#FF3358]' : 'text-[#73737E]'}`} />
                 <span className="truncate">{pl.title}</span>
               </button>
             );

@@ -1,31 +1,44 @@
 import React, { useState } from 'react';
 import { useMusic } from '../context/MusicContext';
-import { Play, ArrowLeft, Trash2, Plus, Music } from 'lucide-react';
+import { Play, ArrowLeft, Trash2, Plus, Music, LayoutGrid } from 'lucide-react';
 import { CoverArt } from '../components/CoverArt';
+import { CollageReceiptModal } from '../components/CollageReceiptModal';
 
 export const PlaylistDetail: React.FC = () => {
   const {
     selectedPlaylistDetail,
     playlists,
     tracks,
+    recommendedTracks,
+    recentlyPlayed,
+    globalSearchResults,
     playTrack,
     deletePlaylist,
     removeTrackFromPlaylist,
     addTrackToPlaylist,
     setActiveTab,
     setSelectedPlaylistDetail,
+    uiLang,
   } = useMusic();
 
+  const isBn = uiLang === 'bn';
   const [showAddModal, setShowAddModal] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [collageOpen, setCollageOpen] = useState(false);
 
   if (!selectedPlaylistDetail) return null;
 
   const livePlaylist =
     playlists.find((p) => p.id === selectedPlaylistDetail.id) || selectedPlaylistDetail;
 
-  const playlistTracks = tracks.filter((t) => livePlaylist.trackIds.includes(t.id));
-  const availableTracks = tracks.filter((t) => !livePlaylist.trackIds.includes(t.id));
+  const allKnownTracksMap = new Map<string, typeof tracks[number]>();
+  for (const t of [...tracks, ...recommendedTracks, ...recentlyPlayed, ...globalSearchResults]) {
+    if (!allKnownTracksMap.has(t.id)) allKnownTracksMap.set(t.id, t);
+  }
+  const allKnownTracks = Array.from(allKnownTracksMap.values());
+
+  const playlistTracks = allKnownTracks.filter((t) => livePlaylist.trackIds.includes(t.id));
+  const availableTracks = allKnownTracks.filter((t) => !livePlaylist.trackIds.includes(t.id));
 
   return (
     <div className="max-w-4xl mx-auto space-y-8 pb-36">
@@ -78,6 +91,15 @@ export const PlaylistDetail: React.FC = () => {
             >
               <Plus className="w-4 h-4" />
               <span>Add Songs</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCollageOpen(true)}
+              className="bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-white font-medium px-4 py-2.5 rounded-xl flex items-center gap-2 text-xs transition-colors cursor-pointer"
+            >
+              <LayoutGrid className="w-4 h-4 text-[#FF3358]" />
+              <span>{isBn ? '২x২ কোলাজ পোস্টার' : '2x2 Collage Poster'}</span>
             </button>
 
             {!confirmDelete ? (
@@ -235,6 +257,16 @@ export const PlaylistDetail: React.FC = () => {
           </div>
         </div>
       )}
+
+      <CollageReceiptModal
+        isOpen={collageOpen}
+        onClose={() => setCollageOpen(false)}
+        mode="collage"
+        title={livePlaylist.title}
+        creatorName={livePlaylist.creatorName}
+        tracks={playlistTracks}
+        isBn={isBn}
+      />
     </div>
   );
 };

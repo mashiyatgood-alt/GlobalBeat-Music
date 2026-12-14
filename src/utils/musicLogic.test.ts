@@ -207,6 +207,444 @@ test('extractExpressionSearchQuery prioritizes quoted remembered lyrics or clean
   );
 });
 
+test('scoreTrackMatch rejects wrong-artist covers, instrumentals, and techno remixes', async () => {
+  const { scoreTrackMatch, rankSearchResults, doesYoutubeTitleMatchTrack } = await import('./musicLogic');
 
+  const wrongTechno = {
+    ...sampleTracks[1],
+    id: 'techno',
+    title: 'Blinding Lights (Techno)',
+    artist: 'Error404, Glowave Town',
+    durationSeconds: 185,
+  };
+  const wrongInstrumental = {
+    ...sampleTracks[1],
+    id: 'inst',
+    title: 'Blinding Lights',
+    artist: 'Giacomo Bucci',
+    durationSeconds: 170,
+  };
+  const rightTrack = {
+    ...sampleTracks[1],
+    id: 'real',
+    title: 'Blinding Lights',
+    artist: 'The Weeknd',
+    durationSeconds: 200,
+    source: 'itunes' as const,
+  };
+
+  assert.equal(scoreTrackMatch(wrongTechno, 'Blinding Lights', 'The Weeknd', 200), 0);
+  assert.equal(scoreTrackMatch(wrongInstrumental, 'Blinding Lights', 'The Weeknd', 200), 0);
+  assert.ok(scoreTrackMatch(rightTrack, 'Blinding Lights', 'The Weeknd', 200) >= 1.2);
+
+  const ranked = rankSearchResults([wrongTechno, wrongInstrumental, rightTrack], 'Blinding Lights The Weeknd');
+  assert.equal(ranked[0].id, 'real');
+
+  assert.equal(
+    doesYoutubeTitleMatchTrack('The Weeknd - Blinding Lights (Official Audio)', 'TheWeekndVEVO', wrongTechno),
+    false
+  );
+  assert.equal(
+    doesYoutubeTitleMatchTrack('The Weeknd - Blinding Lights (Official Audio)', 'TheWeekndVEVO', rightTrack),
+    true
+  );
+});
+
+test('computeListeningReport aggregates seconds, top track, top artist, and streak', async () => {
+  const { computeListeningReport } = await import('./musicLogic');
+  const now = new Date('2026-12-06T12:00:00Z').getTime();
+  const oneDay = 24 * 60 * 60 * 1000;
+  const events = [
+    {
+      id: 'e1',
+      trackId: 't1',
+      title: 'Pal Pal',
+      artist: 'Afusic',
+      coverUrl: '',
+      genre: 'Pop',
+      durationSeconds: 210,
+      playedAt: now - 1000,
+    },
+    {
+      id: 'e2',
+      trackId: 't1',
+      title: 'Pal Pal',
+      artist: 'Afusic',
+      coverUrl: '',
+      genre: 'Pop',
+      durationSeconds: 210,
+      playedAt: now - oneDay,
+    },
+    {
+      id: 'e3',
+      trackId: 't2',
+      title: 'Alo',
+      artist: 'Tahsan',
+      coverUrl: '',
+      genre: 'Bangla Pop',
+      durationSeconds: 240,
+      playedAt: now - 10 * oneDay,
+    },
+  ];
+
+  const weekly = computeListeningReport(events, now, 'week');
+  assert.equal(weekly.totalPlays, 2);
+  assert.equal(weekly.totalSeconds, 420);
+  assert.equal(weekly.topTracks[0].title, 'Pal Pal');
+  assert.equal(weekly.topArtists[0].name, 'Afusic');
+  assert.equal(weekly.streakDays >= 2, true);
+
+  const monthly = computeListeningReport(events, now, 'month');
+  assert.equal(monthly.totalPlays, 3);
+  assert.equal(monthly.uniqueTracks, 2);
+});
+
+test('getCircadianState adapts mood label across morning, afternoon, evening, and night', async () => {
+  const { getCircadianState } = await import('./musicLogic');
+  assert.equal(getCircadianState(9).windowId, 'morning');
+  assert.equal(getCircadianState(14).windowId, 'afternoon');
+  assert.equal(getCircadianState(19).windowId, 'evening');
+  assert.equal(getCircadianState(23).windowId, 'night');
+});
+
+test('computeTodayListeningStats computes today minutes and bounded goal percentage', async () => {
+  const { computeTodayListeningStats } = await import('./musicLogic');
+  const now = new Date('2026-12-06T18:00:00Z').getTime();
+  const events = [
+    {
+      id: 't1',
+      trackId: 'x1',
+      title: 'Song A',
+      artist: 'Artist A',
+      coverUrl: '',
+      genre: 'Pop',
+      durationSeconds: 900,
+      playedAt: now - 60_000,
+    },
+    {
+      id: 't2',
+      trackId: 'x2',
+      title: 'Song B',
+      artist: 'Artist B',
+      coverUrl: '',
+      genre: 'Pop',
+      durationSeconds: 1200,
+      playedAt: now - 3 * 24 * 60 * 60 * 1000,
+    },
+  ];
+  const stats = computeTodayListeningStats(events, now, 30);
+  assert.equal(stats.playsToday, 1);
+  assert.equal(stats.minutesToday, 15);
+  assert.equal(stats.goalPercent, 50);
+});
+
+test('parseLrcLyrics parses LRC timestamps and findActiveLyricIndex tracks playback time', async () => {
+  const { parseLrcLyrics, findActiveLyricIndex } = await import('./musicLogic');
+  const sample = `[00:12.50] First line\n[00:25.00] Second line\n[01:02.20] Third line`;
+  const parsed = parseLrcLyrics(sample);
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[0].time, 12.5);
+  assert.equal(parsed[2].time, 62.2);
+  assert.equal(findActiveLyricIndex(parsed, 5), -1);
+  assert.equal(findActiveLyricIndex(parsed, 15), 0);
+  assert.equal(findActiveLyricIndex(parsed, 26), 1);
+  assert.equal(findActiveLyricIndex(parsed, 70), 2);
+});
+
+test('worldLanguages supports 100+ languages, RTL scripts, and safe DOM translation filters', async () => {
+  const { WORLD_LANGUAGES, findWorldLanguage } = await import('../data/worldLanguages');
+  const { shouldSkipTranslation } = await import('./siteTranslator');
+
+  assert.equal(WORLD_LANGUAGES.length >= 100, true);
+  assert.equal(findWorldLanguage('bn').nativeName, 'বাংলা');
+  assert.equal(findWorldLanguage('ar').rtl, true);
+  assert.equal(findWorldLanguage('unknown-code').code, 'en');
+
+  assert.equal(shouldSkipTranslation('ZUNELORA', 'es'), true);
+  assert.equal(shouldSkipTranslation('03:45', 'hi'), true);
+  assert.equal(shouldSkipTranslation('+3dB', 'fr'), true);
+  assert.equal(shouldSkipTranslation('শুরু করুন', 'bn'), true);
+  assert.equal(shouldSkipTranslation('Discover Weekly Mix', 'es'), false);
+});
+
+test('buildTrackShareUrl encodes song metadata, cover image, youtubeId, sender credit, and optional startSeconds', async () => {
+  const { buildTrackShareUrl } = await import('./shareGraphics');
+  const urlStr = buildTrackShareUrl(
+    'https://zunelora.app',
+    {
+      ...sampleTracks[0],
+      id: 'saavn-xyz',
+      title: 'Alo',
+      artist: 'Tahsan',
+      coverUrl: 'https://cdn.example.com/alo.jpg',
+      youtubeId: 'abc123yt',
+    },
+    'Nadia',
+    85
+  );
+  const parsed = new URL(urlStr);
+  assert.equal(parsed.searchParams.get('track'), 'saavn-xyz');
+  assert.equal(parsed.searchParams.get('t'), 'Alo');
+  assert.equal(parsed.searchParams.get('a'), 'Tahsan');
+  assert.equal(parsed.searchParams.get('c'), 'https://cdn.example.com/alo.jpg');
+  assert.equal(parsed.searchParams.get('yt'), 'abc123yt');
+  assert.equal(parsed.searchParams.get('from'), 'Nadia');
+  assert.equal(parsed.searchParams.get('start'), '85');
+});
+
+test('normalizeSearchQueryTypos fixes common music typos and preserves clean queries', async () => {
+  const { normalizeSearchQueryTypos } = await import('./musicLogic');
+  const fixed1 = normalizeSearchQueryTypos('tahsn');
+  assert.equal(fixed1.wasCorrected, true);
+  assert.equal(fixed1.normalized, 'tahsan');
+
+  const fixed2 = normalizeSearchQueryTypos('arijt singh');
+  assert.equal(fixed2.wasCorrected, true);
+  assert.equal(fixed2.normalized, 'arijit singh');
+
+  const exact = normalizeSearchQueryTypos('Artcell Oniket Prantor');
+  assert.equal(exact.wasCorrected, false);
+});
+
+test('createReverbImpulseSamples produces bounded decaying stereo-ready samples', async () => {
+  const { createReverbImpulseSamples } = await import('./musicLogic');
+  const samples = createReverbImpulseSamples(8000, 1.5, 2.5);
+  assert.equal(samples.length, 12000);
+  for (let i = 0; i < samples.length; i += 250) {
+    assert.equal(samples[i] >= -1 && samples[i] <= 1, true);
+  }
+  const startEnergy = Math.abs(samples[10]);
+  const tailEnergy = Math.abs(samples[samples.length - 10]);
+  assert.equal(tailEnergy <= startEnergy + 0.05, true);
+});
+
+test('encodeWavBytes writes a valid PCM RIFF WAVE header and exact byte length', async () => {
+  const { encodeWavBytes } = await import('./musicLogic');
+  const left = new Float32Array([0, 0.5, -0.5, 0.25]);
+  const right = new Float32Array([0, -0.5, 0.5, -0.25]);
+  const wav = encodeWavBytes([left, right], 44100);
+  assert.equal(wav.byteLength, 44 + 4 * 2 * 2);
+  const magicRiff = String.fromCharCode(wav[0], wav[1], wav[2], wav[3]);
+  const magicWave = String.fromCharCode(wav[8], wav[9], wav[10], wav[11]);
+  const magicData = String.fromCharCode(wav[36], wav[37], wav[38], wav[39]);
+  assert.equal(magicRiff, 'RIFF');
+  assert.equal(magicWave, 'WAVE');
+  assert.equal(magicData, 'data');
+});
+
+test('applyLyricTimeOffset shifts synced timestamps and clamps negative values to 0', async () => {
+  const { applyLyricTimeOffset } = await import('./musicLogic');
+  const lines = [
+    { time: 1.0, text: 'Line 1' },
+    { time: 10.5, text: 'Line 2' },
+  ];
+  const earlier = applyLyricTimeOffset(lines, -1.5);
+  assert.equal(earlier[0].time, 0);
+  assert.equal(earlier[1].time, 9.0);
+
+  const later = applyLyricTimeOffset(lines, 0.5);
+  assert.equal(later[0].time, 1.5);
+  assert.equal(later[1].time, 11.0);
+});
+
+test('filterAndSortLibraryTracks filters by query/genre and sorts cleanly without mutating', async () => {
+  const { filterAndSortLibraryTracks } = await import('./musicLogic');
+  const byTitle = filterAndSortLibraryTracks(sampleTracks, '', 'All', 'title');
+  assert.equal(byTitle[0].title, 'Alo');
+
+  const byHype = filterAndSortLibraryTracks(sampleTracks, '', 'All', 'hype');
+  assert.equal(byHype[0].id, '3');
+
+  const filteredByArtist = filterAndSortLibraryTracks(sampleTracks, 'Panda', 'Lo-Fi', 'artist');
+  assert.equal(filteredByArtist.length, 2);
+});
+
+test('createLocalAudioTrack extracts Artist - Title and metadata cleanly', async () => {
+  const { createLocalAudioTrack } = await import('./musicLogic');
+  const t1 = createLocalAudioTrack('local-1', 'Tahsan - Alo_Live.mp3', 'blob:http://localhost/1', 214, 5242880);
+  assert.equal(t1.source, 'local');
+  assert.equal(t1.artist, 'Tahsan');
+  assert.equal(t1.title, 'Alo Live');
+  assert.equal(t1.duration, '3:34');
+  assert.equal(t1.isFullTrack, true);
+
+  const t2 = createLocalAudioTrack('local-2', 'voice_memo_take.wav', 'blob:http://localhost/2', 45);
+  assert.equal(t2.artist, 'Local Device File');
+  assert.equal(t2.title, 'voice memo take');
+});
+
+test('buildAdaptiveRecommendationQueries adapts dynamically to recent listening history, likes, and circadian window', async () => {
+  const { buildAdaptiveRecommendationQueries, rankTracksForUserAdaptive } = await import('./musicLogic');
+  const history = [
+    {
+      id: 'ev-1',
+      trackId: 't-afusic',
+      title: 'Pal Pal',
+      artist: 'Afusic',
+      genre: 'Indie Pop',
+      coverUrl: '',
+      durationSeconds: 200,
+      playedAt: Date.now() - 2000,
+    },
+    {
+      id: 'ev-2',
+      trackId: 't-afusic2',
+      title: 'Heer',
+      artist: 'Afusic',
+      genre: 'Indie Pop',
+      coverUrl: '',
+      durationSeconds: 185,
+      playedAt: Date.now() - 4000,
+    },
+  ];
+  const res = buildAdaptiveRecommendationQueries({
+    favoriteGenres: ['Pop'],
+    favoriteCreators: ['Coldplay'],
+    listeningHistory: history,
+    likedTracks: [{ ...sampleTracks[2], isLiked: true }],
+    circadianWindow: 'night',
+    seedIndex: 1,
+  });
+
+  assert.equal(res.topLiveArtists[0], 'Afusic');
+  assert.equal(res.queries[0], 'Afusic');
+  assert.equal(res.basisLabel.includes('Afusic'), true);
+  assert.equal(res.basisLabel.includes('Late-Night'), true);
+
+  const ranked = rankTracksForUserAdaptive(
+    [
+      { ...sampleTracks[0], id: 'cold', artist: 'Coldplay', title: 'Yellow' },
+      { ...sampleTracks[1], id: 'af', artist: 'Afusic', title: 'Pal Pal', isFullTrack: true },
+    ],
+    {
+      favoriteCreators: ['Coldplay'],
+      listeningHistory: history,
+    }
+  );
+  // Both Afusic (recent history) and Coldplay (favorite) rank above generic baseline
+  assert.equal(ranked.length, 2);
+});
+
+test('computeLiveHypeScore and mergeHypeLeaderboardEntries rank real signals accurately', async () => {
+  const { computeLiveHypeScore, mergeHypeLeaderboardEntries } = await import('./musicLogic');
+  const lowScore = computeLiveHypeScore({ playsCount: 2, likesCount: 1, hypeCount: 1, baseMomentum: 100 });
+  const highScore = computeLiveHypeScore({ playsCount: 5, likesCount: 4, hypeCount: 8, baseMomentum: 100 });
+  assert.ok(highScore > lowScore);
+
+  const merged = mergeHypeLeaderboardEntries([
+    {
+      id: 't1',
+      track: { ...sampleTracks[0], id: 't1', title: 'Track One', artist: 'Artist One' },
+      playsCount: 3,
+      likesCount: 1,
+      hypeCount: 5,
+      baseMomentum: 200,
+      liveScore: 0,
+      lastActivityAt: 1000,
+    },
+    {
+      id: 't2',
+      track: { ...sampleTracks[1], id: 't2', title: 'Track Two', artist: 'Artist Two' },
+      playsCount: 20,
+      likesCount: 10,
+      hypeCount: 35,
+      baseMomentum: 200,
+      liveScore: 0,
+      lastActivityAt: 2000,
+    },
+  ]);
+
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].id, 't2');
+  assert.ok(merged[0].liveScore > merged[1].liveScore);
+});
+
+test('isCleanOfficialArtistTrack and pickCleanHeroTrackForArtist reject spoof/masala meme tracks', async () => {
+  const { isCleanOfficialArtistTrack, pickCleanHeroTrackForArtist } = await import('./musicLogic');
+
+  const spoofTrack = {
+    ...sampleTracks[0],
+    id: 'spoof-1',
+    title: 'Taylor Swift Masala',
+    artist: 'DJ Meme & Parody',
+    album: 'Funny Remix Mix',
+  };
+  const cleanTrack = {
+    ...sampleTracks[1],
+    id: 'ts-clean',
+    title: 'Cruel Summer',
+    artist: 'Taylor Swift',
+    album: 'Lover',
+    isFullTrack: true,
+    audioUrl: 'https://example.com/cruel-summer.mp3',
+    hypeCount: 50,
+  };
+  const coverTrack = {
+    ...sampleTracks[2],
+    id: 'ts-8d',
+    title: 'Blank Space (8D Audio)',
+    artist: 'Taylor Swift',
+    album: '8D Mix',
+  };
+
+  assert.equal(isCleanOfficialArtistTrack(spoofTrack, 'Taylor Swift'), false);
+  assert.equal(isCleanOfficialArtistTrack(coverTrack, 'Taylor Swift'), false);
+  assert.equal(isCleanOfficialArtistTrack(cleanTrack, 'Taylor Swift'), true);
+
+  const picked = pickCleanHeroTrackForArtist([spoofTrack, coverTrack, cleanTrack], 'Taylor Swift');
+  assert.ok(picked);
+  assert.equal(picked?.id, 'ts-clean');
+  assert.equal(pickCleanHeroTrackForArtist([spoofTrack], 'Taylor Swift'), null);
+});
+
+test('computeObsessedArtistProfile prioritizes recent replay loops over static defaults', async () => {
+  const { computeObsessedArtistProfile } = await import('./musicLogic');
+  const now = Date.now();
+
+  // Case 1: New account with chosen favoriteCreators and default follows
+  const chosenOnly = computeObsessedArtistProfile({
+    favoriteCreators: ['Taylor Swift'],
+    followedArtistIds: ['Kaelen Vey', 'Nori & Tape'],
+    circadianWindow: 'night',
+    nowMs: now,
+  });
+  assert.ok(chosenOnly);
+  assert.equal(chosenOnly?.artistName, 'Taylor Swift');
+  assert.equal(chosenOnly?.behavioralSignal, 'chosen-muse');
+
+  // Case 2: Listener obsessively replays Arijit Singh 3 times right now -> flips #1 to Arijit Singh
+  const replayObsessed = computeObsessedArtistProfile({
+    favoriteCreators: ['Taylor Swift'],
+    followedArtistIds: ['Kaelen Vey'],
+    listeningHistory: [
+      { id: '1', trackId: 'a1', title: 'Tum Hi Ho', artist: 'Arijit Singh, Mithoon', genre: 'Bollywood', coverUrl: '', durationSeconds: 260, playedAt: now - 60_000 },
+      { id: '2', trackId: 'a2', title: 'Channa Mereya', artist: 'Arijit Singh', genre: 'Bollywood', coverUrl: '', durationSeconds: 290, playedAt: now - 120_000 },
+      { id: '3', trackId: 'a3', title: 'Kesariya', artist: 'Arijit Singh', genre: 'Bollywood', coverUrl: '', durationSeconds: 250, playedAt: now - 180_000 },
+    ],
+    circadianWindow: 'night',
+    nowMs: now,
+  });
+  assert.ok(replayObsessed);
+  assert.equal(replayObsessed?.artistName, 'Arijit Singh');
+  assert.equal(replayObsessed?.recentPlaysCount, 3);
+  assert.equal(replayObsessed?.behavioralSignal, 'replay-loop');
+  assert.ok(replayObsessed?.behaviorSubtitle.includes('late-night sanctuary'));
+});
+
+test('computeSleepTimerRemainingSeconds correctly calculates countdown and clamps to zero', async () => {
+  const { computeSleepTimerRemainingSeconds } = await import('./musicLogic');
+  const now = 1_000_000;
+  
+  // Future target
+  assert.equal(computeSleepTimerRemainingSeconds(now + 90_000, now), 90);
+  assert.equal(computeSleepTimerRemainingSeconds(now + 1_000, now), 1);
+  
+  // Expired or exact target
+  assert.equal(computeSleepTimerRemainingSeconds(now, now), 0);
+  assert.equal(computeSleepTimerRemainingSeconds(now - 5_000, now), 0);
+  
+  // Null or undefined target
+  assert.equal(computeSleepTimerRemainingSeconds(null, now), 0);
+});
 
 

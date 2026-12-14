@@ -1,7 +1,10 @@
 import React from 'react';
 import { useMusic } from '../context/MusicContext';
 import { TrackRow } from '../components/TrackRow';
-import { UserCheck, UserPlus, ShieldCheck, Disc3, Music2, ArrowLeft, Sparkles } from 'lucide-react';
+import { CoverArt } from '../components/CoverArt';
+import { ArtistPortrait, useArtistPortraitUrl } from '../components/ArtistPortrait';
+import { DEFAULT_USER_AVATAR } from '../data/mockMusic';
+import { UserCheck, UserPlus, ShieldCheck, Play, Music2, ArrowLeft } from 'lucide-react';
 
 export const ArtistDetail: React.FC = () => {
   const {
@@ -12,6 +15,7 @@ export const ArtistDetail: React.FC = () => {
     tracks,
     playlists,
     setActiveTab,
+    setSelectedPlaylistDetail,
     playTrack,
   } = useMusic();
 
@@ -28,10 +32,18 @@ export const ArtistDetail: React.FC = () => {
     topSongIds: [],
   };
 
+  const resolvedArtistPortrait = useArtistPortraitUrl(artist.name);
+  const fallbackAvatar = artist.avatarUrl !== DEFAULT_USER_AVATAR ? artist.avatarUrl : '';
+  const effectiveAvatar = resolvedArtistPortrait || fallbackAvatar;
+  const effectiveBanner =
+    resolvedArtistPortrait && (artist.bannerUrl.includes('hero_concert_stage') || !artist.bannerUrl)
+      ? resolvedArtistPortrait
+      : artist.bannerUrl;
+
   const isFollowing = followedArtistIds.includes(artist.id);
 
   const artistTracks = tracks.filter(
-    (t) => t.artist.toLowerCase() === artist.name.toLowerCase()
+    (t) => t.artist.toLowerCase().includes(artist.name.toLowerCase()) || artist.name.toLowerCase().includes(t.artist.toLowerCase())
   );
   const displayTracks = artistTracks.length > 0 ? artistTracks : tracks.slice(0, 4);
 
@@ -48,102 +60,109 @@ export const ArtistDetail: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#0A0A0D] text-white pb-32">
-      <div className="relative h-72 md:h-96 w-full overflow-hidden">
-        <img
-          src={artist.bannerUrl}
+    <div className="max-w-5xl mx-auto space-y-6 pb-8">
+      <div className="relative h-44 sm:h-60 md:h-72 w-full rounded-2xl overflow-hidden border border-white/[0.08]">
+        <CoverArt
+          src={effectiveBanner}
           alt={artist.name}
-          className="w-full h-full object-cover filter brightness-75 transform hover:scale-105 transition-transform duration-700"
+          className="w-full h-full object-cover object-top brightness-75 scale-105"
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0A0A0D] via-[#0A0A0D]/60 to-transparent" />
-        
+        <div className="absolute inset-0 bg-gradient-to-t from-[#0A0A0D] via-[#0A0A0D]/55 to-transparent" />
+
         <button
+          type="button"
           onClick={() => setActiveTab('home')}
-          className="absolute top-6 left-6 z-10 flex items-center gap-2 px-4 py-2 bg-black/60 backdrop-blur-md rounded-full text-zinc-300 hover:text-white hover:bg-black/80 transition-all border border-white/10"
+          className="absolute top-3 left-3 sm:top-5 sm:left-5 z-10 flex items-center gap-2 px-3.5 py-2 bg-black/65 backdrop-blur-md rounded-xl text-xs font-semibold text-[#D4D4DC] hover:text-white border border-white/[0.12] cursor-pointer"
         >
           <ArrowLeft className="w-4 h-4" />
-          <span className="text-sm font-medium">Back</span>
+          <span>Back</span>
         </button>
       </div>
 
-      <div className="max-w-7xl mx-auto px-6 -mt-24 relative z-10">
-        <div className="flex flex-col md:flex-row items-start md:items-end gap-6 pb-8 border-b border-white/10">
-          <img
-            src={artist.avatarUrl}
+      <div className="px-1 sm:px-4 -mt-16 sm:-mt-20 relative z-10">
+        <div className="flex flex-col md:flex-row items-center md:items-end gap-4 sm:gap-6 pb-6 border-b border-white/[0.08] text-center md:text-left">
+          <ArtistPortrait
+            artistName={artist.name}
+            initialSrc={effectiveAvatar || undefined}
             alt={artist.name}
-            className="w-36 h-36 md:w-44 md:h-44 rounded-2xl object-cover ring-4 ring-[#0A0A0D] shadow-2xl bg-zinc-800"
+            className="w-28 h-28 sm:w-36 sm:h-36 md:w-40 md:h-40 rounded-2xl object-cover object-top ring-4 ring-[#0A0A0D] shadow-2xl bg-[#181820] shrink-0"
+            fallbackTextClassName="text-2xl sm:text-3xl"
           />
-          <div className="flex-1">
-            <div className="flex items-center gap-2 mb-2">
-              <span className="px-3 py-1 bg-[#FF3358]/20 text-[#FF3358] border border-[#FF3358]/30 rounded-full text-xs font-semibold tracking-wide uppercase">
-                {artist.genre}
-              </span>
+
+          <div className="flex-1 min-w-0 space-y-2">
+            <div className="flex items-center justify-center md:justify-start gap-2 text-xs text-[#9E9EA9]">
+              <span className="text-[#FF6B84] font-medium">{artist.genre}</span>
               {artist.isVerified && (
-                <div className="flex items-center gap-1 text-[#FF3358] bg-[#FF3358]/10 px-2.5 py-1 rounded-full text-xs font-medium">
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Verified Creator</span>
-                </div>
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 text-[#D4D4DC]">
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#FF3358]" />
+                    Verified Creator
+                  </span>
+                </>
               )}
             </div>
 
-            <h1 className="text-3xl md:text-5xl font-black tracking-tight text-white mb-2">
+            <h1 className="font-display text-2xl sm:text-4xl font-bold tracking-tight text-white truncate">
               {artist.name}
             </h1>
-            
-            <div className="flex flex-wrap items-center gap-6 text-sm text-zinc-400">
-              <div>
-                <span className="text-white font-bold">{artist.followersCount.toLocaleString()}</span> Followers
-              </div>
-              <div>
-                <span className="text-white font-bold">{artist.monthlyListeners.toLocaleString()}</span> Monthly Listeners
-              </div>
-              <div>
-                <span className="text-white font-bold">{displayTracks.length}</span> Studio Tracks
-              </div>
+
+            <div className="flex flex-wrap items-center justify-center md:justify-start gap-x-5 gap-y-1 text-xs sm:text-sm text-[#9E9EA9] tabular-nums">
+              <span>
+                <strong className="text-white font-semibold">{artist.followersCount.toLocaleString()}</strong> Followers
+              </span>
+              <span>
+                <strong className="text-white font-semibold">{artist.monthlyListeners.toLocaleString()}</strong> Monthly Listeners
+              </span>
+              <span>
+                <strong className="text-white font-semibold">{displayTracks.length}</strong> Tracks
+              </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-4 w-full md:w-auto">
+          <div className="flex items-center gap-3 w-full md:w-auto pt-2 md:pt-0">
             <button
+              type="button"
               onClick={() => toggleFollowArtist(artist.id)}
-              className={`flex-1 md:flex-none flex items-center justify-center gap-2 px-6 py-3 rounded-xl font-bold transition-all shadow-lg ${
+              className={`flex-1 md:flex-none flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors cursor-pointer min-h-[44px] ${
                 isFollowing
-                  ? 'bg-zinc-800 text-white hover:bg-zinc-700 border border-white/10'
-                  : 'bg-[#FF3358] text-white hover:bg-[#e0284c] shadow-[#FF3358]/30 hover:scale-105'
+                  ? 'bg-[#1D1D26] text-white hover:bg-[#272732] border border-white/[0.12]'
+                  : 'bg-[#FF3358] text-white hover:bg-[#E6294B]'
               }`}
             >
               {isFollowing ? (
                 <>
-                  <UserCheck className="w-5 h-5 text-emerald-400" />
+                  <UserCheck className="w-4 h-4 text-[#10B981]" />
                   <span>Following</span>
                 </>
               ) : (
                 <>
-                  <UserPlus className="w-5 h-5" />
+                  <UserPlus className="w-4 h-4" />
                   <span>Follow Artist</span>
                 </>
               )}
             </button>
 
             <button
+              type="button"
               onClick={handlePlayAll}
-              className="px-6 py-3 bg-white text-black hover:bg-zinc-200 font-bold rounded-xl transition-all shadow-xl hover:scale-105 flex items-center gap-2"
+              className="flex-1 md:flex-none px-5 py-2.5 bg-white text-black hover:bg-[#E5E5EA] text-xs sm:text-sm font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer min-h-[44px]"
             >
-              <Disc3 className="w-5 h-5 animate-spin-slow" />
+              <Play className="w-4 h-4 fill-current" />
               <span>Play All</span>
             </button>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 py-8">
-          <div className="lg:col-span-2 space-y-8">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 py-6">
+          <div className="lg:col-span-2 space-y-6">
             <div>
-              <h2 className="text-xl font-bold text-white mb-4 flex items-center gap-2">
-                <Music2 className="w-5 h-5 text-[#FF3358]" />
-                <span>Discography & Studio Releases</span>
+              <h2 className="font-display text-lg sm:text-xl font-bold text-white mb-4 flex items-center gap-2">
+                <Music2 className="w-4 h-4 text-[#FF3358]" />
+                <span>Discography &amp; Releases</span>
               </h2>
               {displayTracks.length === 0 ? (
-                <div className="p-8 rounded-2xl bg-zinc-900/50 border border-white/5 text-center text-zinc-400">
+                <div className="p-8 rounded-2xl bg-[#121217] border border-white/[0.08] text-center text-xs text-[#9E9EA9]">
                   No tracks available yet for this creator.
                 </div>
               ) : (
@@ -157,48 +176,48 @@ export const ArtistDetail: React.FC = () => {
 
             {artistPlaylists.length > 0 && (
               <div>
-                <h2 className="text-xl font-bold text-white mb-4">Featured Playlists</h2>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <h2 className="font-display text-lg font-bold text-white mb-4">Featured Playlists</h2>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {artistPlaylists.map((pl) => (
-                    <div
+                    <button
                       key={pl.id}
-                      className="p-4 rounded-2xl bg-zinc-900/60 border border-white/5 hover:border-[#FF3358]/50 transition-all cursor-pointer group flex items-center gap-4"
+                      type="button"
+                      onClick={() => {
+                        setSelectedPlaylistDetail(pl);
+                        setActiveTab('playlist');
+                      }}
+                      className="p-3.5 rounded-2xl bg-[#121217] hover:bg-[#191922] border border-white/[0.08] transition-colors cursor-pointer group flex items-center gap-3.5 text-left"
                     >
-                      <img src={pl.coverUrl} alt={pl.title} className="w-16 h-16 rounded-xl object-cover" />
-                      <div>
-                        <h3 className="font-bold text-white group-hover:text-[#FF3358] transition-colors">
+                      <CoverArt src={pl.coverUrl} alt={pl.title} className="w-14 h-14 rounded-xl object-cover shrink-0" />
+                      <div className="min-w-0">
+                        <h3 className="font-semibold text-sm text-white group-hover:text-[#FF3358] transition-colors truncate">
                           {pl.title}
                         </h3>
-                        <p className="text-xs text-zinc-400 line-clamp-1">{pl.description}</p>
-                        <span className="text-xs text-zinc-500 mt-1 block">{pl.trackIds.length} tracks</span>
+                        <p className="text-xs text-[#9E9EA9] line-clamp-1">{pl.description}</p>
+                        <span className="text-[11px] text-[#73737E] mt-0.5 block tabular-nums">
+                          {pl.trackIds.length} tracks
+                        </span>
                       </div>
-                    </div>
+                    </button>
                   ))}
                 </div>
               </div>
             )}
           </div>
 
-          <div className="space-y-6">
-            <div className="p-6 rounded-2xl bg-[#121217] border border-white/10 shadow-xl space-y-4">
-              <h3 className="font-bold text-lg text-white flex items-center gap-2">
-                <Sparkles className="w-5 h-5 text-[#FF3358]" />
-                <span>About Creator</span>
-              </h3>
-              <p className="text-sm text-zinc-300 leading-relaxed">{artist.bio}</p>
-              
-              <div className="pt-4 border-t border-white/10 space-y-3 text-sm">
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">Primary Genre</span>
-                  <span className="text-white font-medium">{artist.genre}</span>
+          <div className="space-y-4">
+            <div className="p-5 sm:p-6 rounded-2xl bg-[#121217] border border-white/[0.08] space-y-4">
+              <h3 className="font-display font-bold text-base text-white">About Creator</h3>
+              <p className="text-xs sm:text-sm text-[#C5C5CE] leading-relaxed">{artist.bio}</p>
+
+              <div className="pt-4 border-t border-white/[0.08] space-y-2.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#9E9EA9]">Primary Genre</span>
+                  <span className="text-white font-medium text-right">{artist.genre}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">Global Ranking</span>
-                  <span className="text-white font-medium">Top 50 Creator</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-zinc-400">Audio Fidelity</span>
-                  <span className="text-[#FF3358] font-bold">Lossless 24-Bit / 96kHz</span>
+                <div className="flex justify-between gap-2">
+                  <span className="text-[#9E9EA9]">Studio Playback</span>
+                  <span className="text-[#FF6B84] font-medium text-right">Audio + Video Ready</span>
                 </div>
               </div>
             </div>

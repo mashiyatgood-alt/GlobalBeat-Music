@@ -14,6 +14,7 @@ export interface Track {
   source?: TrackSource;
   isFullTrack?: boolean;
   lyrics: string;
+  syncedLyrics?: string;
   hypeCount: number;
   likesCount: number;
   year: number;
@@ -101,4 +102,116 @@ export interface ArtistProfile {
   isVerified: boolean;
   topSongIds: string[];
 }
+
+export type ReportPeriod = 'week' | 'month' | 'year';
+
+export interface ListeningEvent {
+  id: string;
+  trackId: string;
+  title: string;
+  artist: string;
+  genre: string;
+  coverUrl: string;
+  durationSeconds: number;
+  playedAt: number;
+}
+
+export interface ListeningReport {
+  period: ReportPeriod;
+  totalPlays: number;
+  totalSeconds: number;
+  uniqueTracks: number;
+  uniqueArtists: number;
+  streakDays: number;
+  peakWindow: string;
+  topTracks: Array<{
+    trackId: string;
+    title: string;
+    artist: string;
+    coverUrl: string;
+    plays: number;
+    seconds: number;
+  }>;
+  topArtists: Array<{
+    name: string;
+    plays: number;
+    seconds: number;
+    coverUrl: string;
+  }>;
+  topGenres: Array<{
+    genre: string;
+    plays: number;
+    percent: number;
+  }>;
+  dailyBuckets: Array<{
+    label: string;
+    plays: number;
+    minutes: number;
+  }>;
+}
+
+export type AmbientSoundType = 'none' | 'rain' | 'vinyl' | 'night';
+
+export interface MoodCapsule {
+  id: string;
+  label: string;
+  tagline: string;
+  query: string;
+  accentColor: string;
+  ambientHint: AmbientSoundType;
+}
+
+export interface CircadianState {
+  windowId: 'morning' | 'afternoon' | 'evening' | 'night';
+  greetingLabel: string;
+  moodSubtitle: string;
+  recommendedMoodId: string;
+  glowGradient: string;
+}
+
+export interface SyncedLyricLine {
+  time: number;
+  text: string;
+}
+
+export type AudioStylePreset = 'normal' | 'slowed-reverb' | 'nightcore';
+
+export interface JamReaction {
+  id: string;
+  emoji: string;
+  user: string;
+  at: number;
+}
+
+export interface JamMessage {
+  id: string;
+  user: string;
+  text: string;
+  at: number;
+}
+
+export interface JamRoomState {
+  code: string;
+  hostName: string;
+  track: Track | null;
+  isPlaying: boolean;
+  position: number;
+  updatedAt: number;
+  reactions: JamReaction[];
+  queue?: Track[];
+  messages?: JamMessage[];
+}
+
+export interface ContextRoutine {
+  id: string;
+  titleEn: string;
+  titleBn: string;
+  subtitleEn: string;
+  subtitleBn: string;
+  query: string;
+  ambientSound: AmbientSoundType;
+  enableCrossfade: boolean;
+  accentColor: string;
+}
+
 
